@@ -3,7 +3,7 @@
 **A live terminal dashboard for the LLM running on your machine.**
 
 It finds the inference servers you already have up (llama.cpp `llama-server`,
-ollama, vLLM, SGLang, Strata, Maya, NInfer, TensorFold, …), reads their counters and NVIDIA, AMD or Intel
+ollama, vLLM, SGLang, Strata, Maya, Basalt, NInfer, TensorFold, TabbyAPI, …), reads their counters and NVIDIA, AMD or Intel
 GPU telemetry, and turns them into a truecolor picture of what the model is doing
 right now: tokens per second, time to first token, GPU load and memory, context fill, speculative-decoding
 acceptance, which layers are busy on which GPU, and, with a small server patch,
@@ -905,7 +905,7 @@ while the key row shortens its own labels. Truecolor is auto-detected with a
 | request log | one record per `id_task`; averages from accumulated deltas |
 | util, VRAM, power, °C, clocks, fan, PCIe link | NVIDIA in-process NVML (`nvidia-smi --query-gpu=…` fallback), Intel `xpu-smi --query-gpu=…`, or Linux amdgpu sysfs and hwmon, every poll. NVIDIA additionally reports the memory temperature — NVML field value 82 on the in-process path, `temperature.memory` on the CLI one — shown as `mem 71°` beside the die temperature on cards whose driver reports the sensor (HBM parts such as the CMP 170HX it was verified on); it reads blank elsewhere. The clocks-event reasons badge is NVML `nvmlDeviceGetCurrentClocksEventReasons` (`…ClocksThrottleReasons` on drivers that predate the rename) in process, and `clocks_event_reasons.active` (else `clocks_throttle_reasons.active`) on the CLI, a bitmask decoded per `nvml.h`. On Intel, fan speed is the `xe` driver's hwmon tachometer (RPM); utilization that samples ~0 while clocks are boosted is reconstructed from the clock ratio and marked `~`; PCIe link and an unsupported temperature read blank. Unified-memory parts (NVIDIA GB10 / DGX Spark) report no device memory, fan or memory-busy counter at all: NVML stays the backend for the fields that *do* answer, and the memory bar relabels itself (see `VRAM weights vs KV` and Troubleshooting). AMD APUs (BC-250 / Cyan Skillfish, Strix Halo) are unified too but *measured*: the driver reports a 512 MiB VRAM carve-out plus a GTT heap spanning the shared RAM pool, and the backend shows the sum of both heaps as the `UNIFIED` pool — the same figures nvtop prints for an integrated GPU |
 | system RAM | Linux `/proc/meminfo` (`MemTotal − MemAvailable` in use, `Cached` as page cache) and the server's `VmRSS`; elsewhere the OS memory totals, with no page cache split |
-| VRAM weights vs KV | llama.cpp: **estimate** from GGUF file size × `--tensor-split`, with the tensors override rules keep in RAM left out and the ones they pin to a card counted on it. SGLang: `memory.weight_gb` and `memory.kv_cache_gb` from `/v1/loads`. Maya: the server's own byte counts in `gpu_map[].parts` from `/metrics` (weights = `weights` + `pool` + `drafter` + `tp` + `vision`, KV = `kv`). vLLM and other safetensors servers: **estimate** from the summed size of the served directory's weight shards. On a part with no device memory (GB10 / DGX Spark) the bar is labelled `UNIFIED`: used = the server's weight + KV + CUDA-graph GiB from `/v1/loads` summed over the models that report it, denominator = system RAM — the pool the accelerator shares. vLLM has no `/v1/loads`; a vLLM server is counted by its own declared numbers instead: the served directory's shard sizes for weights, plus the whole `--kv-cache-memory-bytes` pool it was launched with, which vLLM allocates at start-up (the value is read as vLLM reads it: `16g` is 16 × 10⁹ bytes, `16G` is 16 GiB). `kv_cache_usage_perc` from `/metrics` lights the share of that pool holding tokens. Without that flag but with `--gpu-memory-utilization` on the command line, the fill is that fraction of system RAM — the budget vLLM claims at start-up, weights included — never less than the shards; the segment past the weights is then the rest of that budget, so it holds activations and CUDA graphs as well as the KV pool. With neither flag the pool is not counted (vLLM's 0.9 default is not on the command line), and with no number from any model the row degrades to zeros rather than a stand-in. Shards one directory down (`tensors/`) are found when the served directory has none of its own. An amdgpu APU row is the exception: its pool is measured from the driver's VRAM + GTT heaps, which already count every GPU process, so no server declaration overwrites it |
+| VRAM weights vs KV | llama.cpp: **estimate** from GGUF file size × `--tensor-split`, with the tensors override rules keep in RAM left out and the ones they pin to a card counted on it. SGLang: `memory.weight_gb` and `memory.kv_cache_gb` from `/v1/loads`. Maya: the server's own byte counts in `gpu_map[].parts` from `/metrics` (weights = `weights` + `pool` + `drafter` + `tp` + `vision`, KV = `kv`). Basalt: `hardware.gpus[].vram_parts` from `/metrics` (weights = `experts`, KV = `kv`). vLLM and other safetensors servers: **estimate** from the summed size of the served directory's weight shards. On a part with no device memory (GB10 / DGX Spark) the bar is labelled `UNIFIED`: used = the server's weight + KV + CUDA-graph GiB from `/v1/loads` summed over the models that report it, denominator = system RAM — the pool the accelerator shares. vLLM has no `/v1/loads`; a vLLM server is counted by its own declared numbers instead: the served directory's shard sizes for weights, plus the whole `--kv-cache-memory-bytes` pool it was launched with, which vLLM allocates at start-up (the value is read as vLLM reads it: `16g` is 16 × 10⁹ bytes, `16G` is 16 GiB). `kv_cache_usage_perc` from `/metrics` lights the share of that pool holding tokens. Without that flag but with `--gpu-memory-utilization` on the command line, the fill is that fraction of system RAM — the budget vLLM claims at start-up, weights included — never less than the shards; the segment past the weights is then the rest of that budget, so it holds activations and CUDA graphs as well as the KV pool. With neither flag the pool is not counted (vLLM's 0.9 default is not on the command line), and with no number from any model the row degrades to zeros rather than a stand-in. Shards one directory down (`tensors/`) are found when the served directory has none of its own. An amdgpu APU row is the exception: its pool is measured from the driver's VRAM + GTT heaps, which already count every GPU process, so no server declaration overwrites it |
 | layers, heads, experts, MTP layers, engram, quant | GGUF header, or HuggingFace `config.json` (`num_hidden_layers`, `num_attention_heads`, `num_experts` / `num_local_experts`, `num_experts_per_tok`) for safetensors dirs |
 | vision encoder | llama.cpp: `modalities.vision` from `GET /props`, else `--mmproj` / `-hf` on the command line or `LLAMA_ARG_MMPROJ` in `/proc/<pid>/environ`. Placement: CPU for `--no-mmproj-offload` or a process with no GPU runtime in `/proc/<pid>/maps`; otherwise `--mmproj-device` or the first GPU device, mapped to a card by the CUDA driver's `cuDeviceGetPCIBusId` (run in a child process with the server's CUDA variables) matched against nvidia-smi's `pci.bus_id`, or by the one card the process occupies. vLLM / SGLang: `vision_config` in `config.json`, on the model's GPUs (none with `--language-model-only`) |
 | Ollama tag, unload time, CPU/GPU split | `name`, `expires_at`, `size` and `size_vram` from the daemon's `GET /api/ps`; a runner's entry is the tag whose manifest names its blob. CPU-side bytes = `size − size_vram`, which Ollama measures from llama-server's buffer report (weights of CPU-side layers, their KV cache and host compute buffers). See [Ollama](#ollama) |
@@ -1023,7 +1023,10 @@ MTP.
 model name, the first GGUF shard (`--native`) and `--max-context` are read
 from the `--config` JSON, so the header shows the model's layers and experts.
 The native `strata --serve` child holds the GPU memory and is folded into the
-server process.
+server process. A standalone native engine (`strata-q36 --native MODEL.gguf`,
+with `--serve`, `--tokens` or `--bench`) is listed as the model itself: the
+GGUF path and `--max-context` come from its command line, and there is no
+HTTP port to poll until the Python front end is in front of it.
 
 Everything live comes from Strata's JSON `GET /metrics`, polled no faster
 than every 400 ms. From Strata 0.1.40.2 that endpoint answers a client that
@@ -1076,6 +1079,28 @@ run on the CPU, and how full the VRAM and RAM expert slots are. Between
 requests it holds the last request's figures and says so. The panel needs
 nine rows of expert area; on a shorter terminal only the map is drawn.
 
+### Basalt
+
+[Basalt](https://github.com/jesdga95/basalt), a Blackwell fork of Strata,
+keeps its shape: `python -m serve.server --engine-bin …/basalt --config
+X.json` drives a native `basalt --serve --model X.basalt` child, which is
+folded into the server (`basalt-vision` like Strata's vision helper). The
+engine is named `basalt`. Its config is a version 2 file: the model name is
+`models[0].alias` and the context `models[0]["max-context"]`. A server reached
+by `--endpoint` is recognised from `models[].owned_by` in `/metrics` or
+`"service": "basalt"` in `/health`.
+
+Basalt's JSON `/metrics` is Strata's document with a few differences, and
+everything Strata's section says holds otherwise. Finished requests carry
+`decode_tok_s` rather than `decode_ms`; the decode time is `output_tokens` over
+that rate. The draft counts of its DSpark speculation are only per request
+(`requests[].drafts_offered` / `drafts_accepted`), so the dashboard adds up
+each request as it finishes into running totals; the speculative panel is
+titled `dspark` with the depth from `engine.spec`. The VRAM bar uses the
+server's own byte counts from `hardware.gpus[].vram_parts`: weights are
+`experts`, KV is `kv`, the rest is `other`. A `.basalt` pack is not a GGUF, so
+the header has no layer or expert layout for it.
+
 ### NInfer
 
 [NInfer](https://github.com/Neroued/ninfer) builds with the Prometheus
@@ -1110,6 +1135,69 @@ decode time are that window's counter deltas. Drafting (Flash Next's MTP head,
 or `--drafter`) fills the speculative panel from `mtp_drafted_total` and
 `mtp_accepted_total`. With API keys on, `/metrics` needs the key
 (`--api-key-file`) unless the server runs with `--metrics-open`.
+
+### TabbyAPI
+
+[TabbyAPI](https://github.com/theroyallab/tabbyAPI) (ExLlamaV2 / V3) runs as
+`python main.py` (or `start.py`) from its checkout or venv; a command line
+that names `tabby` or `exllama` is detected as `tabbyapi`. Its listen address,
+model name and `max_seq_len` live in the YAML `--config` (the `network:` and
+`model:` blocks, one key per line), and the port falls back to 5000. It can
+also be selected with `--endpoint`, which recognises its `tabbyapi:` samples.
+
+The live numbers come from TabbyAPI's Prometheus `GET /metrics`, which is off
+by default: set `network.enable_metrics: true` in `config.yml`. It takes the
+API key (`--api-key-file`) unless `disable_auth` is set. Prompt, cached and
+generated tokens, requests in flight, TTFT and the server-measured decode time
+(`tokens_predicted_seconds_total`) feed the same panels as vLLM. The token
+counters move during a generation; the draft counters (MTP or a draft model)
+move when a request finishes, so the speculative panel shows each finished
+request's acceptance and holds it until the next. The draft depth is drafted
+tokens per verify step.
+
+### Rapid-MLX
+
+[Rapid-MLX](https://github.com/rapid-labs/rapid-mlx) is detected from
+`rapid-mlx serve` or `rmlx serve` (port 8000 when `--port` is absent), or
+selected with `--endpoint http://127.0.0.1:8000`, which recognises a
+`/metrics` body containing `rapid_mlx_completion_tokens_total`. The model
+name is the first positional token after `serve`
+(`rapid-mlx serve qwen3.5-4b-4bit`). `--port`, `--host`, `--api-key`,
+`--api-key-file`, and `--served-model-name` may precede it. Any other
+flag that takes a value has to follow the model name, or that value is
+read as the name.
+Context comes from `/v1/models` when the command line has no context flag.
+
+Rapid-MLX exposes three endpoints the dashboard uses:
+
+- **`GET /v1/status`** — preferred source of live progress. Each row carries
+  `request_id`, `phase` (`generation` or `prefill`), `prompt_tokens`,
+  `completion_tokens`, `cached_tokens`, and `ttft_s` (JSON null while queued
+  or before the first token). The dashboard picks the generation row first
+  (prefill row as fallback) and reports its per-request throughput, TTFT, cache
+  hit, and request log entries. An idle server returns `requests: []` — not
+  an error — so the panel shows `processing: false` without back-off.
+- **`GET /metrics`** — plain Prometheus text (no namespace prefix). MTP
+  drafting is `rapid_mlx_spec_decode_attempts_total`,
+  `rapid_mlx_spec_decode_accepts_total`, and
+  `rapid_mlx_spec_decode_verify_calls_total` (`method="mtp"`). Those fill
+  the speculative panel's draft, accepted, and verify counters, and the
+  panel is titled MTP. Depth is the deepest `depth` label on
+  `rapid_mlx_spec_decode_drafted_by_depth_total` with a non-zero count.
+  The older `rapid_mlx_suffix_decode_*` series fills those same counters
+  only when the MTP counters are still zero, and the panel is then titled
+  SPECULATIVE suffix. The two series are not added together. When `/v1/status`
+  refuses or is missing, the poller falls back to `/metrics` and reports
+  tokens generated during the current run, not the server's lifetime
+  total. A counter that drops, as on a restart, starts that run over.
+- **`GET /v1/models`** — context window (`context_window` or
+  `context_length`), used to fill the context panel when the command line
+  omits `--context`. A repo id with no local path is resolved in the
+  Hugging Face cache, and that snapshot's safetensors headers fill the
+  memory pipeline's tensor table.
+
+The expert panel stays `simulated`: Rapid-MLX does not currently export
+per-expert routing data, so expert routing is not available from this server.
 
 ### Ollama
 
