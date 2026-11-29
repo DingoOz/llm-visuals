@@ -197,6 +197,7 @@ fn demo_model_n(ctx_max: usize, idx: usize) -> DetectedModel {
             n_mtp: p.n_mtp,
             engram: None,
             quant: None,
+            layer_loop: None,
         }),
         // Shaped like a real file of that class: for an MoE most bytes are experts.
         tensors: Some(crate::gguf::TensorSummary {

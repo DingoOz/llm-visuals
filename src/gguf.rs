@@ -22,6 +22,24 @@ pub struct GgufInfo {
     /// A checkpoint folder's quantization as its `config.json` states it
     /// (`4-bit`, `FP8`); a GGUF's is in its file name.
     pub quant: Option<String>,
+    /// A looped model's recurrent core (`loop_config` in `config.json`):
+    /// layers `[start, end)` run `passes` times per token.
+    pub layer_loop: Option<LayerLoop>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LayerLoop {
+    pub start: usize,
+    pub end: usize,
+    pub passes: usize,
+}
+
+impl LayerLoop {
+    /// Layer visits per token over `n_layers`: the core counts `passes` times.
+    pub fn visits(&self, n_layers: usize) -> usize {
+        let core = self.end.min(n_layers).saturating_sub(self.start);
+        n_layers - core + core * self.passes
+    }
 }
 
 /// An engram module: a conditional-memory table indexed by hashing the last
@@ -142,6 +160,7 @@ pub fn read_info(path: &Path) -> Result<GgufInfo, String> {
         n_mtp,
         engram,
         quant: None,
+        layer_loop: None,
     })
 }
 
