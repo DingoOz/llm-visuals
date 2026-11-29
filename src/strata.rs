@@ -780,7 +780,34 @@ pub fn is_gpu_plan(process_name: &str, cmdline: &str) -> bool {
 /// into the Python HTTP server. A standalone native `--serve` (no Python
 /// parent) is the server itself and is not folded.
 pub fn is_engine(process_name: &str, cmdline: &str) -> bool {
-    is_native_binary(process_name, cmdline) && cmdline.split_whitespace().any(|t| t == "--serve")
+    is_native_binary(process_name, cmdline)
+        && cmdline
+            .split_whitespace()
+            .any(|t| t == "--serve" || t == "--remote-tail")
+}
+
+/// Which half of a cross-process layer split an engine is, and where the
+/// split falls: `--remote-head` runs the embedding, layers `[0, K)` and the
+/// output head beside `--serve`; `--remote-tail` runs layers `[K, n)` on
+/// another card (`strata-inkling` split builds, `--remote-split K`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitHalf {
+    Head(usize),
+    Tail(usize),
+}
+
+pub fn split_half(cmdline: &str) -> Option<SplitHalf> {
+    let k: usize = crate::sglang::cmdline_flag(cmdline, "--remote-split")?
+        .parse()
+        .ok()?;
+    let has = |f: &str| cmdline.split_whitespace().any(|t| t == f);
+    if has("--remote-head") {
+        Some(SplitHalf::Head(k))
+    } else if has("--remote-tail") {
+        Some(SplitHalf::Tail(k))
+    } else {
+        None
+    }
 }
 
 /// Maya's vision encoder, which its server runs beside the engine
@@ -1531,6 +1558,28 @@ mod tests {
         assert!(is_helper(
             "strata-vision",
             "strata-vision --mmproj /m/mmproj-F16.gguf --model /m/vocab.gguf"
+        ));
+    }
+
+    #[test]
+    fn a_split_engine_is_two_engines_and_names_its_half() {
+        let head =
+            "/r/build-inkling-sm120/src/inkling2/strata-inkling --serve --native /m/I.strata \
+                    --max-context 262144 --remote-head inks1 --remote-split 12";
+        let tail = "/r/build-inkling-sm70/src/inkling2/strata-inkling --remote-tail inks1 \
+                    --remote-split 12 --native /m/I.strata --gpu 0";
+        assert!(is_engine("strata-inkling", head));
+        assert!(is_engine("strata-inkling", tail));
+        assert_eq!(split_half(head), Some(SplitHalf::Head(12)));
+        assert_eq!(split_half(tail), Some(SplitHalf::Tail(12)));
+        assert_eq!(
+            split_half("/r/strata-inkling --serve --native /m/I.strata"),
+            None
+        );
+        // A DeepSeek lane server is neither: it serves another engine.
+        assert!(!is_engine(
+            "strata-dsv41",
+            "/r/strata-dsv41 --lane-server ds4y"
         ));
     }
 

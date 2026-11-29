@@ -343,7 +343,16 @@ fn hf_config_info(dir: &Path) -> Option<GgufInfo> {
     let n_kv_heads = pick("num_key_value_heads").unwrap_or(n_heads);
     let n_experts = pick("num_experts")
         .or_else(|| pick("num_local_experts"))
+        .or_else(|| pick("n_routed_experts"))
         .unwrap_or(0);
+    let layer_loop = root.get("loop_config").and_then(|l| {
+        let lp = crate::gguf::LayerLoop {
+            start: usize_at(l, "core_start")?,
+            end: usize_at(l, "core_end")?,
+            passes: usize_at(l, "num_passes")?,
+        };
+        (lp.passes > 1 && lp.end > lp.start).then_some(lp)
+    });
     let n_experts_used = pick("num_experts_per_tok").unwrap_or(0);
     let ctx_train = pick("max_position_embeddings").unwrap_or(0);
     let n_embd = pick("hidden_size").unwrap_or(0);
@@ -373,7 +382,25 @@ fn hf_config_info(dir: &Path) -> Option<GgufInfo> {
         n_mtp: 0,
         engram: None,
         quant: config_quant(&v),
+        layer_loop,
     })
+}
+
+/// A Strata-native model file (`Model-SQ-15.strata`) has no header this
+/// reads; the checkpoint's `config.json` sits beside it, and the quant tag is
+/// what the file name adds to the folder's name (`SQ-15`).
+fn strata_native_info(file: &Path) -> Option<GgufInfo> {
+    let dir = file.parent()?;
+    let mut info = hf_config_info(dir)?;
+    let stem = file.file_stem()?.to_string_lossy();
+    if let Some(tag) = stem
+        .strip_prefix(info.name.as_str())
+        .map(|t| t.trim_start_matches(['-', '_', '.']))
+        .filter(|t| !t.is_empty())
+    {
+        info.quant = Some(tag.to_string());
+    }
+    Some(info)
 }
 
 /// MLX writes `quantization: {bits, mode}` (mode `affine`, or a format such
@@ -463,10 +490,21 @@ fn fold_away_strata_engine(pid: u32, process_name: &str, cmdline: &str) -> bool 
     if !crate::strata::is_engine(process_name, cmdline) {
         return false;
     }
-    match parent_pid(pid) {
-        None => true,
-        Some(ppid) => crate::strata::is_server(&read_cmdline(ppid).unwrap_or_default()),
+    // A wrapper script between them (`strata-inkling` split builds start
+    // both halves from one `bash` launcher) makes the server a grandparent.
+    let Some(mut p) = parent_pid(pid) else {
+        return true;
+    };
+    for _ in 0..4 {
+        if crate::strata::is_server(&read_cmdline(p).unwrap_or_default()) {
+            return true;
+        }
+        match parent_pid(p) {
+            Some(q) if q > 1 => p = q,
+            _ => break,
+        }
     }
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -654,6 +692,10 @@ pub fn detect_models() -> Vec<DetectedModel> {
     // Maya's vision helper, by the server that runs it: where the encoder is.
     let mut helper_place: std::collections::HashMap<u32, vision::Place> =
         std::collections::HashMap::new();
+    // A Strata engine split across processes: each half's card and split
+    // point, by the engine's parent.
+    let mut split_halves: std::collections::HashMap<u32, Vec<(crate::strata::SplitHalf, u32)>> =
+        std::collections::HashMap::new();
     let have_gpu_list = !gpu_procs.is_empty();
 
     for app in gpu_procs {
@@ -666,6 +708,12 @@ pub fn detect_models() -> Vec<DetectedModel> {
                 e.0 = e.0.saturating_add(app.mem_used_mb);
                 if !e.1.contains(&app.gpu_index) {
                     e.1.push(app.gpu_index);
+                }
+                if let Some(half) = crate::strata::split_half(&cmdline) {
+                    split_halves
+                        .entry(ppid)
+                        .or_default()
+                        .push((half, app.gpu_index));
                 }
                 if helper {
                     helper_place.insert(
@@ -789,7 +837,33 @@ pub fn detect_models() -> Vec<DetectedModel> {
         );
     }
 
+    // An engine started through a wrapper script (`strata-inkling` split
+    // builds run both halves from one `bash` launcher) has the server as a
+    // grandparent: fold onto the nearest ancestor that serves.
+    let owner = |pid: u32, by_pid: &std::collections::HashMap<u32, DetectedModel>| {
+        let mut p = pid;
+        for _ in 0..4 {
+            if by_pid.contains_key(&p) {
+                return Some(p);
+            }
+            p = parent_pid(p).filter(|&q| q > 1)?;
+        }
+        None
+    };
+    let helper_place: std::collections::HashMap<u32, vision::Place> = helper_place
+        .into_iter()
+        .filter_map(|(p, place)| Some((owner(p, &by_pid)?, place)))
+        .collect();
+    let mut helper_place = helper_place;
+    let split_halves: std::collections::HashMap<u32, Vec<(crate::strata::SplitHalf, u32)>> =
+        split_halves
+            .into_iter()
+            .filter_map(|(p, h)| Some((owner(p, &by_pid)?, h)))
+            .collect();
     for (ppid, (mem, gpus)) in worker_gpu {
+        let Some(ppid) = owner(ppid, &by_pid) else {
+            continue;
+        };
         if let Some(m) = by_pid.get_mut(&ppid) {
             m.mem_used_mb = m.mem_used_mb.saturating_add(mem);
             for g in gpus {
@@ -869,11 +943,19 @@ pub fn detect_models() -> Vec<DetectedModel> {
                 if m.tensors.is_none() {
                     m.tensors = crate::safetensors::read_summary(&resolved).ok();
                 }
+            } else if resolved.extension().and_then(|e| e.to_str()) == Some("strata") {
+                m.gguf = strata_native_info(&resolved);
+                m.path = Some(resolved);
             } else if resolved.is_file() {
                 load_gguf_metadata(m, resolved);
             }
         }
         m.gpu_indices.sort_unstable();
+        if let Some(halves) = split_halves.get(&m.pid) {
+            if let Some(split) = split_from_halves(halves, m.n_layers()) {
+                m.tensor_split = split;
+            }
+        }
         m.vision = detect_vision(m);
         if let Some(place) = helper_place.remove(&m.pid) {
             m.vision = Some(Vision {
@@ -902,6 +984,33 @@ pub fn detect_models() -> Vec<DetectedModel> {
         models.retain(|m| !m.is_idle_daemon());
     }
     models
+}
+
+/// `tensor_split` (layers per host GPU index, as `layer_device` reads it)
+/// for an engine split into a head on one card and a tail on another.
+/// `None` unless both halves are seen, agree on the split and the head's card
+/// comes first: `layer_device` walks the split in index order.
+fn split_from_halves(
+    halves: &[(crate::strata::SplitHalf, u32)],
+    n_layers: usize,
+) -> Option<Vec<f32>> {
+    use crate::strata::SplitHalf;
+    let head = halves.iter().find_map(|(h, g)| match h {
+        SplitHalf::Head(k) => Some((*k, *g)),
+        _ => None,
+    })?;
+    let tail = halves.iter().find_map(|(h, g)| match h {
+        SplitHalf::Tail(k) => Some((*k, *g)),
+        _ => None,
+    })?;
+    let (k, head_gpu, tail_gpu) = (head.0, head.1 as usize, tail.1 as usize);
+    if tail.0 != k || head_gpu >= tail_gpu || n_layers == 0 || k >= n_layers {
+        return None;
+    }
+    let mut split = vec![0.0; tail_gpu + 1];
+    split[head_gpu] = k as f32;
+    split[tail_gpu] = (n_layers - k) as f32;
+    Some(split)
 }
 
 /// Strata's command line names only its `--config` JSON; the model's name,
@@ -3055,6 +3164,57 @@ mod tests {
         assert_eq!(g.n_experts_used, 8);
         assert_eq!(g.ctx_train, 40960);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn strata_native_model_reads_the_checkpoint_config_beside_it() {
+        let dir = std::env::temp_dir().join("llm-visuals-test-strata-native/Inkling-2-Mini");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{
+              "model_type": "inkling2_loop",
+              "text_config": {
+                "model_type": "inkling2_loop_text",
+                "num_hidden_layers": 24,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 8,
+                "hidden_size": 2304,
+                "n_routed_experts": 128,
+                "num_experts_per_tok": 8,
+                "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3}
+              }
+            }"#,
+        )
+        .unwrap();
+        let g = strata_native_info(&dir.join("Inkling-2-Mini-SQ-15.strata")).expect("config");
+        assert_eq!(g.n_layers, 24);
+        assert_eq!(g.n_experts, 128);
+        assert_eq!(g.n_experts_used, 8);
+        assert_eq!(g.quant.as_deref(), Some("SQ-15"));
+        let lp = g.layer_loop.expect("loop");
+        assert_eq!((lp.start, lp.end, lp.passes), (6, 18, 3));
+        assert_eq!(lp.visits(24), 48);
+        std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn split_halves_become_a_tensor_split_by_host_gpu() {
+        use crate::strata::SplitHalf::{Head, Tail};
+        assert_eq!(
+            split_from_halves(&[(Tail(12), 1), (Head(12), 0)], 24),
+            Some(vec![12.0, 12.0])
+        );
+        assert_eq!(
+            split_from_halves(&[(Head(8), 0), (Tail(8), 2)], 24),
+            Some(vec![8.0, 0.0, 16.0])
+        );
+        // One half unseen, the halves disagree, or the head's card is later:
+        // no split rather than a wrong one.
+        assert_eq!(split_from_halves(&[(Head(12), 0)], 24), None);
+        assert_eq!(split_from_halves(&[(Head(12), 0), (Tail(10), 1)], 24), None);
+        assert_eq!(split_from_halves(&[(Head(12), 1), (Tail(12), 0)], 24), None);
+        assert_eq!(split_from_halves(&[(Head(12), 0), (Tail(12), 1)], 0), None);
     }
 
     #[test]

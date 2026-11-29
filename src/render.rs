@@ -533,6 +533,26 @@ impl Renderer {
                             Span::styled(format!(" ({} KV)", g.n_kv_heads), st(pal::TEXT_DIM)),
                         ],
                     ));
+                    if let Some(lp) = g.layer_loop {
+                        segs.push((
+                            5,
+                            vec![
+                                Span::styled(
+                                    format!(
+                                        "loop L{}–{} ×{}",
+                                        lp.start,
+                                        lp.end.saturating_sub(1),
+                                        lp.passes
+                                    ),
+                                    st(pal::AMBER),
+                                ),
+                                Span::styled(
+                                    format!(" ({} visits/token)", lp.visits(g.n_layers)),
+                                    st(pal::TEXT_DIM),
+                                ),
+                            ],
+                        ));
+                    }
                     if g.is_moe() {
                         segs.push((
                             6,
