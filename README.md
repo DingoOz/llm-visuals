@@ -3,7 +3,7 @@
 **A live terminal dashboard for the LLM running on your machine.**
 
 It finds the inference servers you already have up (llama.cpp `llama-server`,
-ollama, vLLM, SGLang, Strata, Maya, Basalt, NInfer, TensorFold, TabbyAPI, …), reads their counters and NVIDIA, AMD or Intel
+ollama, vLLM, SGLang, Strata, RustingStrata, Maya, Basalt, NInfer, TensorFold, TabbyAPI, …), reads their counters and NVIDIA, AMD or Intel
 GPU telemetry, and turns them into a truecolor picture of what the model is doing
 right now: tokens per second, time to first token, GPU load and memory, context fill, speculative-decoding
 acceptance, which layers are busy on which GPU, and, with a small server patch,
@@ -1050,6 +1050,23 @@ from the `totals.drafts_offered` / `drafts_accepted` counters; they move only
 when a request ends, so the gauge shows each finished request's acceptance
 (spread over its server-measured decode time) and holds it until the next. The VRAM weights/KV split is the usual
 file-size estimate, which does not fit Strata's RAM-resident experts.
+
+### RustingStrata
+
+[RustingStrata](https://github.com/RustingStudio/RustingStrata) is a separate
+engine from the Python Strata above: one Rust binary, `rustingstrata serve`,
+on `--addr host:port` (`127.0.0.1:8080` by default). It is recognised by its
+keyless `GET /props`, whose `build_info` reads `rustingstrata X.Y.Z`; its
+`/v1/models` says `owned_by: "strata"`, which alone would route it to the old
+adapter, and its llama.cpp-shaped `/props` would otherwise name it
+llama.cpp. Everything live comes from JSON `GET /api/stats`, polled no faster
+than every 400 ms: state (`reading` / `generating`), the live prompt size and
+read progress, generated tokens, finished requests with their prefill and
+decode times, and the speculative draft counters. The request's prompt size
+appears at completion on builds that predate the live fields, which then
+show only `busy` and `live_tokens`. The key is `--api-key` or
+`STRATA_API_KEY` in the server's environment. `/metrics` is Prometheus text
+under `strata_*` names; the dashboard does not read it.
 
 ### Maya
 

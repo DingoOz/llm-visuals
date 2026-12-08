@@ -32,6 +32,7 @@ mod rapid_mlx;
 mod regress;
 mod render;
 mod replay;
+mod rustingstrata;
 mod safetensors;
 mod settings;
 mod sglang;
@@ -275,6 +276,12 @@ async fn discover(args: &Args, auth: &HttpAuth) -> (Vec<DetectedModel>, Option<S
                     fm.gguf = m.gguf;
                     fm.tensors = m.tensors;
                     fm.offload = m.offload;
+                }
+                // An endpoint probe reads `/v1/models` only; RustingStrata's
+                // `owned_by` says "strata" and its process scan is the one
+                // that knows the engine (and the `--addr`).
+                if m.engine == "rustingstrata" {
+                    fm.engine = m.engine.clone();
                 }
                 // The process scan can place the encoder; a port probe can't.
                 if m.vision.is_some()
@@ -581,6 +588,51 @@ async fn poll_server(
                 poll
             };
             tokio::time::sleep(delay).await;
+        }
+    }
+    if model.engine == "rustingstrata" {
+        // RustingStrata's `/api/stats` carries the live request and the
+        // finished-request list in one JSON document; never poll faster than
+        // 400 ms. Older servers omit the live prompt fields, and the adapter
+        // then reads busy / live_tokens and closes from `recent[]`.
+        let delay = poll.max(Duration::from_millis(400));
+        let mut adapter = strata::StrataAdapter::default();
+        let mut ctx = model.ctx_max.unwrap_or(0);
+        let mut misses = 0u32;
+        loop {
+            if let Some(st) = rustingstrata::poll_stats(&model.host, port, &auth).await {
+                misses = 0;
+                if st.ctx > 0 {
+                    ctx = st.ctx;
+                }
+                let m = rustingstrata::metrics(&st, ctx);
+                let mut stats = adapter.observe(&m);
+                if stats.ctx_max == 0 {
+                    stats.ctx_max = ctx;
+                }
+                let _ = live_tx.try_send((pid, stats));
+                if let Some(sp) = m.spec.clone() {
+                    let _ = spec_tx.try_send((pid, sp));
+                }
+            } else {
+                misses = misses.saturating_add(1);
+                if misses == 3 {
+                    let denied =
+                        observe::auth_refusal(&model.host, port, &auth, "/api/stats").await;
+                    let stats = LiveStats {
+                        ctx_max: ctx,
+                        auth_denied: denied,
+                        ..Default::default()
+                    };
+                    let _ = live_tx.try_send((pid, stats));
+                }
+            }
+            let sleep = if misses >= 3 {
+                delay.max(Duration::from_secs(2))
+            } else {
+                delay
+            };
+            tokio::time::sleep(sleep).await;
         }
     }
     if strata::is_family(&model.engine) {
@@ -3056,6 +3108,85 @@ mod tests {
             }
         });
         (port, shutdown_tx)
+    }
+
+    /// RustingStrata's keyless `/props` and its `/metrics` / `/api/stats`.
+    /// `loaded` false is the chat-page server started without a model.
+    async fn spawn_rustingstrata_server(loaded: bool) -> (u16, tokio::sync::oneshot::Sender<()>) {
+        let stats = std::fs::read_to_string("fixtures/rustingstrata-stats.json").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    res = listener.accept() => {
+                        let Ok((mut stream, _)) = res else { break };
+                        let stats = stats.clone();
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 1024];
+                            let Ok(n) = stream.read(&mut buf).await else { return };
+                            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                            let (status, body) = if req.starts_with("GET /api/stats") {
+                                ("200 OK", stats)
+                            } else if req.starts_with("GET /metrics") {
+                                ("200 OK", "strata_up 1\nstrata_slots 1\nstrata_busy 1\n".to_string())
+                            } else if req.starts_with("GET /props") {
+                                ("200 OK", r#"{"role":"model","model_alias":"qwen3.6-35b-a3b","model_path":"/m/qwen3.6-35b-a3b.gguf","total_slots":1,"default_generation_settings":{"n_ctx":32768},"build_info":"rustingstrata 1.6.1"}"#.to_string())
+                            } else if req.starts_with("GET /v1/models") {
+                                let data = if loaded {
+                                    r#"[{"id":"qwen3.6-35b-a3b","object":"model","owned_by":"strata","meta":{"n_ctx":32768}}]"#
+                                } else {
+                                    "[]"
+                                };
+                                ("200 OK", format!(r#"{{"object":"list","data":{data}}}"#))
+                            } else {
+                                ("404 Not Found", r#"{"error":{"message":"not found"}}"#.to_string())
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        });
+                    }
+                }
+            }
+        });
+        (port, shutdown_tx)
+    }
+
+    #[tokio::test]
+    async fn discover_names_rustingstrata_and_reads_its_stats() {
+        let (port, _shutdown) = spawn_rustingstrata_server(true).await;
+        let auth = HttpAuth::default();
+        let m = model_detect::probe_endpoint("127.0.0.1", port, "", &auth)
+            .await
+            .expect("the server");
+        assert_eq!(m.engine, "rustingstrata");
+        assert_eq!(m.name, "qwen3.6-35b-a3b");
+        assert_eq!(m.ctx_max, Some(32768));
+
+        let st = rustingstrata::poll_stats("127.0.0.1", port, &auth)
+            .await
+            .expect("the stats document");
+        assert_eq!(st.state.as_deref(), Some("reading"));
+        let live = strata::live_stats(&rustingstrata::metrics(&st, 0));
+        assert!(live.processing);
+        assert_eq!(live.prompt_processed, 512);
+    }
+
+    #[tokio::test]
+    async fn a_chat_page_server_with_no_model_is_still_rustingstrata() {
+        let (port, _shutdown) = spawn_rustingstrata_server(false).await;
+        let m = model_detect::probe_endpoint("127.0.0.1", port, "", &HttpAuth::default())
+            .await
+            .expect("the server");
+        assert_eq!(m.engine, "rustingstrata");
+        // /v1/models is empty; /props names the model and the window.
+        assert_eq!(m.name, "qwen3.6-35b-a3b");
+        assert_eq!(m.ctx_max, Some(32768));
     }
 
     #[tokio::test]
