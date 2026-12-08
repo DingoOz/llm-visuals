@@ -1,0 +1,37 @@
+{
+  "model": "qwen3.6-35b-a3b",
+  "loading": false,
+  "unloaded": false,
+  "backend": "vulkan",
+  "device": "AMD Radeon RX 7900 XTX",
+  "ctx": 32768,
+  "slots": 1,
+  "vram": [4294967296, 25769803776],
+  "ram_cap": 34359738368,
+  "experts": [120, 4],
+  "drafts": [640, 512],
+  "draft_kind": "mtp",
+  "busy": 1,
+  "live_tokens": 12,
+  "state": "reading",
+  "live_prompt": 2048,
+  "live_prompt_read": 512,
+  "live_prefill_tok_s": 743.5,
+  "requests": 3,
+  "prompt_tokens": 5000,
+  "cached_tokens": 800,
+  "completion_tokens": 900,
+  "recent": [
+    {
+      "at": 1795728000,
+      "model": "qwen3.6-35b-a3b",
+      "system_tokens": 40,
+      "cached_tokens": 800,
+      "prompt_tokens": 2400,
+      "completion_tokens": 312,
+      "prefill_ms": 1840.0,
+      "decode_ms": 4100.0,
+      "finish": "length"
+    }
+  ]
+}

@@ -890,6 +890,11 @@ pub fn detect_models() -> Vec<DetectedModel> {
         if crate::strata::is_family(&m.engine) {
             apply_strata_config(m);
         }
+        // RustingStrata's documented key variable keeps the key out of the
+        // process list; only this user can read the environment.
+        if m.engine == "rustingstrata" && m.api_key.is_none() {
+            m.api_key = crate::rustingstrata::env_api_key(m.pid);
+        }
         // `ollama serve` listens where OLLAMA_HOST says, not on its command
         // line; a runner's `--port` is its own and stays.
         if m.engine == "ollama" && !crate::ollama::is_legacy_runner(&m.cmdline) {
@@ -972,7 +977,7 @@ pub fn detect_models() -> Vec<DetectedModel> {
         let has_model = m.path.is_some() || m.gguf.is_some();
         let engine_rank = match m.engine.as_str() {
             "llama.cpp" | "vllm" | "sglang" | "strata" | "maya" | "basalt" | "ninfer"
-            | "tensorfold" | "rapid_mlx" | "exllamav2" | "tabbyapi" => 2,
+            | "tensorfold" | "rapid_mlx" | "rustingstrata" | "exllamav2" | "tabbyapi" => 2,
             "ollama" => 0,
             _ => 1,
         };
@@ -1117,6 +1122,7 @@ fn looks_like_llm(process_name: &str, cmdline: &str) -> bool {
         || c.split_whitespace().any(token_matches)
         || crate::strata::is_server(cmdline)
         || crate::strata::is_native_run(process_name, cmdline)
+        || crate::rustingstrata::is_server(process_name, cmdline)
         || crate::tensorfold::is_server(cmdline)
         // TabbyAPI: `python main.py --config ...` from its checkout or venv.
         || (is_tabby_main(cmdline) && (c.contains("tabby") || c.contains("exllama")))
@@ -1196,7 +1202,9 @@ fn names_a_model(cmdline: &str) -> bool {
 
 fn engine_from(process_name: &str, cmdline: &str) -> String {
     let blob = format!("{process_name} {cmdline}").to_lowercase();
-    if let Some(engine) = crate::strata::server_engine(cmdline) {
+    if let Some(engine) = crate::rustingstrata::engine_name(process_name, cmdline) {
+        engine.into()
+    } else if let Some(engine) = crate::strata::server_engine(cmdline) {
         engine.into()
     } else if let Some(engine) = crate::strata::native_engine_name(process_name, cmdline) {
         engine.into()
@@ -1310,6 +1318,29 @@ fn parse_cmdline(process_name: &str, cmdline: &str) -> ParsedCmd {
             "--ctx-size" | "--ctx_size" | "-c" | "--max-context" => {
                 if let Some(v) = next() {
                     parsed.ctx_max = v.parse().ok();
+                    if inline.is_none() {
+                        i += 1;
+                    }
+                }
+            }
+            // RustingStrata's window flag (its default is 4096; the runtime
+            // window arrives in `/props` and `/api/stats`).
+            "--ctx" if parsed.engine == "rustingstrata" => {
+                if let Some(v) = next() {
+                    parsed.ctx_max = v.parse().ok();
+                    if inline.is_none() {
+                        i += 1;
+                    }
+                }
+            }
+            // RustingStrata binds with one `--addr host:port`, not `--host` +
+            // `--port`.
+            "--addr" if parsed.engine == "rustingstrata" => {
+                if let Some(v) = next() {
+                    if let Some((host, port)) = v.rsplit_once(':') {
+                        parsed.host = connect_host(host);
+                        parsed.port = port.parse().ok();
+                    }
                     if inline.is_none() {
                         i += 1;
                     }
@@ -1524,6 +1555,9 @@ fn parse_cmdline(process_name: &str, cmdline: &str) -> ParsedCmd {
     }
     if parsed.port.is_none() && parsed.engine == "rapid_mlx" {
         parsed.port = Some(crate::rapid_mlx::DEFAULT_PORT);
+    }
+    if parsed.port.is_none() && parsed.engine == "rustingstrata" {
+        parsed.port = Some(crate::rustingstrata::DEFAULT_PORT);
     }
     // The Python HTTP front end is the process that binds a port. A native
     // `strata --serve` / `--tokens` child talks over a pipe, so inventing
@@ -1973,6 +2007,7 @@ pub fn parse_v1_models_json(body: &str) -> Option<(String, Option<String>, Optio
     let root = first.get("root").and_then(|r| r.as_str()).map(String::from);
     let max_len = first
         .get("max_model_len")
+        .or_else(|| first.pointer("/meta/n_ctx"))
         .and_then(|m| m.as_u64())
         .map(|n| n as usize);
     let owned_by = first
@@ -2295,6 +2330,25 @@ pub async fn probe_endpoint(
         }
     }
 
+    // RustingStrata also calls its OpenAI `owned_by` "strata", but answers
+    // `/props` with llama.cpp's shape plus `build_info: "rustingstrata …"`.
+    // That keyless document names it with or without a loaded model, and
+    // before `/metrics`, which a keyed server answers with 401.
+    if engine == "strata" || model_name.is_none() {
+        if let Some(p) = crate::rustingstrata::poll_props(host, port, auth).await {
+            engine = "rustingstrata".to_string();
+            if model_name.is_none() {
+                model_name = p.model;
+            }
+            if model_path.is_none() {
+                model_path = p.path;
+            }
+            if p.ctx > 0 {
+                ctx_max = Some(p.ctx);
+            }
+        }
+    }
+
     if engine == "ollama" || port == 11434 {
         engine = "ollama".to_string();
         // `/v1/models` lists every model pulled, loaded or not; the daemon's
@@ -2357,6 +2411,22 @@ pub async fn probe_endpoint(
             if m.max_context > 0 {
                 ctx_max = Some(m.max_context);
             }
+        } else if body.contains("strata_up") {
+            // RustingStrata: Prometheus names `strata_*`, unlike the old
+            // Strata's `strata:` samples. Its model list may be empty (the
+            // chat page starts without a model), so `/props` still names it.
+            engine = "rustingstrata".to_string();
+            if model_name.is_none() {
+                if let Some(p) = crate::rustingstrata::poll_props(host, port, auth).await {
+                    model_name = p.model;
+                    if model_path.is_none() {
+                        model_path = p.path;
+                    }
+                    if ctx_max.is_none() && p.ctx > 0 {
+                        ctx_max = Some(p.ctx);
+                    }
+                }
+            }
         } else if body.contains("tensorfold:generation_tokens_total") {
             engine = "tensorfold".to_string();
             if model_name.is_none() {
@@ -2394,7 +2464,15 @@ pub async fn probe_endpoint(
     // service, the model and the context. The live numbers still need the
     // key, since they come from /metrics.
     if model_name.is_none() {
-        if let Some(h) = crate::strata::poll_health(host, port, auth).await {
+        if let Some(h) = crate::rustingstrata::poll_health(host, port, auth).await {
+            // Servers that name themselves in `/health` (and answer it
+            // without a key) when `/props` is behind a proxy or missing.
+            engine = "rustingstrata".to_string();
+            model_name = h.model;
+            if ctx_max.is_none() && h.max_context > 0 {
+                ctx_max = Some(h.max_context);
+            }
+        } else if let Some(h) = crate::strata::poll_health(host, port, auth).await {
             engine = if h.maya {
                 "maya"
             } else if h.basalt {
@@ -2413,7 +2491,15 @@ pub async fn probe_endpoint(
     if model_name.is_none() && !saw_vllm_metrics {
         let mut got_props = false;
         if let Ok(props) = http_get(host, port, "/props", auth).await {
-            if let Some(p) = crate::observe::parse_llama_props(&props) {
+            if let Some(p) = crate::rustingstrata::parse_props(&props) {
+                engine = "rustingstrata".to_string();
+                model_name = p.model;
+                model_path = p.path.or(model_path);
+                if ctx_max.is_none() && p.ctx > 0 {
+                    ctx_max = Some(p.ctx);
+                }
+                got_props = true;
+            } else if let Some(p) = crate::observe::parse_llama_props(&props) {
                 engine = "llama.cpp".to_string();
                 model_name = p.model_alias.or(Some(p.model_path.clone()));
                 model_path = Some(PathBuf::from(p.model_path));
@@ -2451,6 +2537,8 @@ pub async fn probe_endpoint(
         // `/metrics` named the engine and `/v1/models` did not. The
         // aggregate counters are still worth polling.
         None if engine == "rapid_mlx" => format!("rapid-mlx-{port}"),
+        // A chat-page server with no model loaded still answers stats.
+        None if engine == "rustingstrata" => format!("rustingstrata-{port}"),
         None => return None,
     };
 
@@ -3382,5 +3470,39 @@ mod tests {
         assert!(resolved.ends_with(fname));
 
         let _ = std::fs::remove_file(local_file);
+    }
+
+    #[test]
+    fn rustingstrata_launch_is_detected() {
+        let cmd =
+            "rustingstrata serve --model /m/qwen3.6-35b-a3b.gguf --addr 0.0.0.0:9123 --ctx 32768";
+        assert!(super::looks_like_llm("rustingstrata", cmd));
+        let m = super::parse_cmdline("rustingstrata", cmd);
+        assert_eq!(m.engine, "rustingstrata");
+        assert_eq!(m.port, Some(9123));
+        // A wildcard bind still answers loopback.
+        assert_eq!(m.host, "127.0.0.1");
+        assert_eq!(m.ctx_max, Some(32768));
+        assert_eq!(m.name, "qwen3.6-35b-a3b");
+
+        let bare = super::parse_cmdline("rustingstrata", "rustingstrata");
+        assert_eq!(bare.engine, "rustingstrata");
+        assert_eq!(bare.port, Some(crate::rustingstrata::DEFAULT_PORT));
+
+        // Its other verbs are not a server.
+        assert!(!super::looks_like_llm(
+            "rustingstrata",
+            "rustingstrata stats"
+        ));
+    }
+
+    #[test]
+    fn model_list_meta_carries_the_context() {
+        let (_, _, ctx, owned_by) = super::parse_v1_models_json(
+            r#"{"object":"list","data":[{"id":"m","owned_by":"strata","meta":{"n_ctx":16384}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(ctx, Some(16384));
+        assert_eq!(owned_by, "strata");
     }
 }
