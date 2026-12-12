@@ -36,6 +36,7 @@ mod rustingstrata;
 mod safetensors;
 mod settings;
 mod sglang;
+mod splash;
 mod strata;
 mod tabby;
 mod tensorfold;
@@ -588,6 +589,51 @@ async fn poll_server(
                 poll
             };
             tokio::time::sleep(delay).await;
+        }
+    }
+    if model.engine == "splash" {
+        // Splash's `/status` is one JSON document the server asks of its
+        // engine loop; never poll it faster than 400 ms. A stale answer (the
+        // loop was busy and the server sent its last snapshot) is skipped
+        // until it is old enough to mean the engine has stopped moving.
+        let delay = poll.max(Duration::from_millis(400));
+        let mut tracker = splash::Tracker::default();
+        let mut ctx = model.ctx_max.unwrap_or(0);
+        let mut misses = 0u32;
+        loop {
+            if let Some(st) = splash::poll_status(&model.host, port, &auth).await {
+                misses = 0;
+                if st.max_context > 0 {
+                    ctx = st.max_context;
+                }
+                if splash::Tracker::wants(&st) {
+                    let (mut stats, spec) = tracker.observe(&st);
+                    if stats.ctx_max == 0 {
+                        stats.ctx_max = ctx;
+                    }
+                    let _ = live_tx.try_send((pid, stats));
+                    if let Some(sp) = spec {
+                        let _ = spec_tx.try_send((pid, sp));
+                    }
+                }
+            } else {
+                misses = misses.saturating_add(1);
+                if misses == 3 {
+                    let denied = observe::auth_refusal(&model.host, port, &auth, "/status").await;
+                    let stats = LiveStats {
+                        ctx_max: ctx,
+                        auth_denied: denied,
+                        ..Default::default()
+                    };
+                    let _ = live_tx.try_send((pid, stats));
+                }
+            }
+            let sleep = if misses >= 3 {
+                delay.max(Duration::from_secs(2))
+            } else {
+                delay
+            };
+            tokio::time::sleep(sleep).await;
         }
     }
     if model.engine == "rustingstrata" {
@@ -3187,6 +3233,96 @@ mod tests {
         // /v1/models is empty; /props names the model and the window.
         assert_eq!(m.name, "qwen3.6-35b-a3b");
         assert_eq!(m.ctx_max, Some(32768));
+    }
+
+    /// Splash's `/status`, `/v1/models` (`owned_by: "splash"`) and its
+    /// Prometheus `/metrics`; with `key`, every route but `/health` wants it.
+    async fn spawn_splash_server(
+        key: Option<&'static str>,
+    ) -> (u16, tokio::sync::oneshot::Sender<()>) {
+        let status = std::fs::read_to_string("fixtures/splash-status.json").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    res = listener.accept() => {
+                        let Ok((mut stream, _)) = res else { break };
+                        let status = status.clone();
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 2048];
+                            let Ok(n) = stream.read(&mut buf).await else { return };
+                            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                            let authorized = key.is_none_or(|k| {
+                                req.contains(&format!("Bearer {k}"))
+                            });
+                            let (code, body) = if req.starts_with("GET /health") {
+                                ("200 OK", r#"{"status":"ok"}"#.to_string())
+                            } else if !authorized {
+                                ("401 Unauthorized", r#"{"error":{"message":"invalid api key"}}"#.to_string())
+                            } else if req.starts_with("GET /status") {
+                                ("200 OK", status)
+                            } else if req.starts_with("GET /metrics") {
+                                ("200 OK", "# TYPE splash_decode_output_tokens_total counter\nsplash_decode_output_tokens_total 18340\n".to_string())
+                            } else if req.starts_with("GET /v1/models") {
+                                ("200 OK", r#"{"object":"list","data":[{"id":"unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M","object":"model","created":0,"owned_by":"splash","max_model_len":131072,"context_length":131072}]}"#.to_string())
+                            } else {
+                                ("404 Not Found", r#"{"error":{"message":"not found"}}"#.to_string())
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        });
+                    }
+                }
+            }
+        });
+        (port, shutdown_tx)
+    }
+
+    #[tokio::test]
+    async fn discover_names_splash_and_reads_its_status() {
+        let (port, _shutdown) = spawn_splash_server(None).await;
+        let auth = HttpAuth::default();
+        let m = model_detect::probe_endpoint("127.0.0.1", port, "", &auth)
+            .await
+            .expect("the server");
+        assert_eq!(m.engine, "splash");
+        assert_eq!(m.name, "Qwen4-35B-A3B-GGUF:Q4_K_M");
+        assert_eq!(m.ctx_max, Some(131072));
+
+        let st = splash::poll_status("127.0.0.1", port, &auth)
+            .await
+            .expect("the status document");
+        let (live, spec) = splash::Tracker::default().observe(&st);
+        // The decoding request is the one followed.
+        assert!(live.processing);
+        assert_eq!(live.id_task, 41);
+        assert_eq!(live.decoded, 212);
+        assert_eq!(live.slots_busy, 2);
+        assert_eq!(live.n_slots, 4);
+        assert_eq!(spec.expect("DFlash2 counters").draft_tokens, 21_000);
+    }
+
+    #[tokio::test]
+    async fn a_keyed_splash_server_is_read_with_its_key_and_named_without() {
+        let (port, _shutdown) = spawn_splash_server(Some("sk-splash")).await;
+        let none = HttpAuth::default();
+        assert!(splash::poll_status("127.0.0.1", port, &none)
+            .await
+            .is_none());
+        assert_eq!(
+            observe::auth_refusal("127.0.0.1", port, &none, "/status").await,
+            Some(401)
+        );
+        let keyed = HttpAuth::from_token(Some("sk-splash".into()));
+        assert!(splash::poll_status("127.0.0.1", port, &keyed)
+            .await
+            .is_some());
     }
 
     #[tokio::test]

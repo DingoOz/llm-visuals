@@ -895,6 +895,20 @@ pub fn detect_models() -> Vec<DetectedModel> {
         if m.engine == "rustingstrata" && m.api_key.is_none() {
             m.api_key = crate::rustingstrata::env_api_key(m.pid);
         }
+        // Splash's launcher hands `--api-key` to its server as
+        // `SPLASH_API_KEY`; a launcher without `--port` serves `SPLASH_PORT`.
+        if m.engine == "splash" {
+            if m.api_key.is_none() {
+                m.api_key = crate::splash::env_api_key(m.pid);
+            }
+            let named_port = m
+                .cmdline
+                .split_whitespace()
+                .any(|t| t == "--port" || t.starts_with("--port="));
+            if m.port.is_some() && !named_port {
+                m.port = Some(crate::splash::env_port(m.pid));
+            }
+        }
         // `ollama serve` listens where OLLAMA_HOST says, not on its command
         // line; a runner's `--port` is its own and stays.
         if m.engine == "ollama" && !crate::ollama::is_legacy_runner(&m.cmdline) {
@@ -977,7 +991,8 @@ pub fn detect_models() -> Vec<DetectedModel> {
         let has_model = m.path.is_some() || m.gguf.is_some();
         let engine_rank = match m.engine.as_str() {
             "llama.cpp" | "vllm" | "sglang" | "strata" | "maya" | "basalt" | "ninfer"
-            | "tensorfold" | "rapid_mlx" | "rustingstrata" | "exllamav2" | "tabbyapi" => 2,
+            | "tensorfold" | "rapid_mlx" | "rustingstrata" | "splash" | "exllamav2"
+            | "tabbyapi" => 2,
             "ollama" => 0,
             _ => 1,
         };
@@ -1123,6 +1138,7 @@ fn looks_like_llm(process_name: &str, cmdline: &str) -> bool {
         || crate::strata::is_server(cmdline)
         || crate::strata::is_native_run(process_name, cmdline)
         || crate::rustingstrata::is_server(process_name, cmdline)
+        || crate::splash::is_server(cmdline)
         || crate::tensorfold::is_server(cmdline)
         // TabbyAPI: `python main.py --config ...` from its checkout or venv.
         || (is_tabby_main(cmdline) && (c.contains("tabby") || c.contains("exllama")))
@@ -1202,7 +1218,9 @@ fn names_a_model(cmdline: &str) -> bool {
 
 fn engine_from(process_name: &str, cmdline: &str) -> String {
     let blob = format!("{process_name} {cmdline}").to_lowercase();
-    if let Some(engine) = crate::rustingstrata::engine_name(process_name, cmdline) {
+    if crate::splash::is_server(cmdline) {
+        "splash".into()
+    } else if let Some(engine) = crate::rustingstrata::engine_name(process_name, cmdline) {
         engine.into()
     } else if let Some(engine) = crate::strata::server_engine(cmdline) {
         engine.into()
@@ -1558,6 +1576,22 @@ fn parse_cmdline(process_name: &str, cmdline: &str) -> ParsedCmd {
     }
     if parsed.port.is_none() && parsed.engine == "rustingstrata" {
         parsed.port = Some(crate::rustingstrata::DEFAULT_PORT);
+    }
+    if parsed.engine == "splash" {
+        // `-m server.server` is the module and `--model` a repo id; the
+        // weights are the model directory the launcher assembled.
+        let launch = crate::splash::launch(cmdline);
+        if let Some(model) = &launch.model {
+            parsed.name = crate::splash::display_name(model);
+        }
+        parsed.path = launch.dir;
+        if launch.unix_socket {
+            // Nothing listens on a port to poll.
+            parsed.port = None;
+        } else if parsed.port.is_none() {
+            // The launcher's `SPLASH_PORT` is read once the pid is known.
+            parsed.port = Some(crate::splash::DEFAULT_PORT);
+        }
     }
     // The Python HTTP front end is the process that binds a port. A native
     // `strata --serve` / `--tokens` child talks over a pipe, so inventing
@@ -2427,6 +2461,8 @@ pub async fn probe_endpoint(
                     }
                 }
             }
+        } else if body.contains("splash_decode_output_tokens_total") {
+            engine = "splash".to_string();
         } else if body.contains("tensorfold:generation_tokens_total") {
             engine = "tensorfold".to_string();
             if model_name.is_none() {
@@ -2577,7 +2613,13 @@ pub async fn probe_endpoint(
     let gpu_indices = Vec::new();
 
     Some(DetectedModel {
-        name: final_name.clone(),
+        // Splash's model list says `OWNER/REPO`; its process scan names the
+        // repo alone, and both should read alike.
+        name: if engine == "splash" {
+            crate::splash::display_name(&final_name)
+        } else {
+            final_name.clone()
+        },
         path: resolved_path,
         pid: 0,
         process_name: format!("{engine} (:{port})"),
@@ -3504,5 +3546,46 @@ mod tests {
         .unwrap();
         assert_eq!(ctx, Some(16384));
         assert_eq!(owned_by, "strata");
+    }
+
+    #[test]
+    fn splash_server_is_detected_with_its_model_directory() {
+        // What `splash serve` execs into, keeping the launcher's pid.
+        let cmd = "/Users/u/splash/.venv/bin/python -u -P -m server.server \
+            /Users/u/splash/install/models/qwen38 --model mlx-community/Qwen3.8-27B-4bit \
+            --binary /Users/u/splash/build/splash --port 8001 \
+            --serve-record /Users/u/Library/Caches/splash/serve-8001.json --host 0.0.0.0";
+        assert!(super::looks_like_llm("python3.13", cmd));
+        let m = super::parse_cmdline("python3.13", cmd);
+        assert_eq!(m.engine, "splash");
+        // A dotted version survives, where a file stem would cut it.
+        assert_eq!(m.name, "Qwen3.8-27B-4bit");
+        assert_eq!(
+            m.path,
+            Some(PathBuf::from("/Users/u/splash/install/models/qwen38"))
+        );
+        assert_eq!(m.port, Some(8001));
+        assert_eq!(m.host, "127.0.0.1");
+
+        // The launcher, still preparing the model: its port is the default
+        // (or `SPLASH_PORT`, read from its environment once its pid is known).
+        let launcher = "python3.13 -u /Users/u/splash/install/launcher.py serve \
+            --model unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M";
+        assert!(super::looks_like_llm("python3.13", launcher));
+        let m = super::parse_cmdline("python3.13", launcher);
+        assert_eq!(m.engine, "splash");
+        assert_eq!(m.name, "Qwen4-35B-A3B-GGUF:Q4_K_M");
+        assert_eq!(m.port, Some(crate::splash::DEFAULT_PORT));
+        assert_eq!(m.path, None);
+
+        // A UNIX socket has no port to poll.
+        let m = super::parse_cmdline("python3.13", &format!("{cmd} --host unix:/tmp/s.sock"));
+        assert_eq!(m.port, None);
+
+        // The native engine is the server's child, not a model of its own.
+        assert!(!super::looks_like_llm(
+            "splash",
+            "/Users/u/splash/build/splash serve-native /Users/u/splash/install/models/qwen38"
+        ));
     }
 }

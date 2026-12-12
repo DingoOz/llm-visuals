@@ -3,7 +3,7 @@
 **A live terminal dashboard for the LLM running on your machine.**
 
 It finds the inference servers you already have up (llama.cpp `llama-server`,
-ollama, vLLM, SGLang, Strata, RustingStrata, Maya, Basalt, NInfer, TensorFold, TabbyAPI, …), reads their counters and NVIDIA, AMD or Intel
+ollama, vLLM, SGLang, Strata, RustingStrata, Maya, Basalt, NInfer, TensorFold, TabbyAPI, Splash, …), reads their counters and NVIDIA, AMD or Intel
 GPU telemetry, and turns them into a truecolor picture of what the model is doing
 right now: tokens per second, time to first token, GPU load and memory, context fill, speculative-decoding
 acceptance, which layers are busy on which GPU, and, with a small server patch,
@@ -894,13 +894,13 @@ while the key row shortens its own labels. Truecolor is auto-detected with a
 | Metric | Source |
 |---|---|
 | decode tok/s | llama.cpp: delta of `n_decoded` from `GET /slots`. When that field is absent, delta of `llamacpp:tokens_predicted_total` from `GET /metrics`, anchored at the start of the request. vLLM: `/metrics` generation counter. SGLang: `decode_moments[5]` from `GET /v1/loads`. Strata: `live.generated` from `GET /metrics`. 1 s sliding window. Polls go to the server's `--host` (loopback when it bound `0.0.0.0`) |
-| prefill tok/s | llama.cpp: `n_prompt_tokens_processed`. vLLM: prompt-token counter minus `prompt_tokens_cached_total` (its prompt counter is the whole prompt, cached included). SGLang: `total_prefill_uncached_tokens`, or `sglang:realtime_tokens_total{mode="prefill_compute"}` with `--enable-metrics`. Strata: engine-measured `live.prefill_tok_s_mean`, then uncached tokens / `prompt_ms` at completion, from JSON `GET /metrics` |
+| prefill tok/s | llama.cpp: `n_prompt_tokens_processed`. vLLM: prompt-token counter minus `prompt_tokens_cached_total` (its prompt counter is the whole prompt, cached included). SGLang: `total_prefill_uncached_tokens`, or `sglang:realtime_tokens_total{mode="prefill_compute"}` with `--enable-metrics`. Strata: engine-measured `live.prefill_tok_s_mean`, then uncached tokens / `prompt_ms` at completion, from JSON `GET /metrics`. Splash: the change in `metrics.prefill_input_tokens` over the change in `prefill_wall_ms`, from JSON `GET /status` |
 | time to first token | slot turning busy → first decoded token, quantised to the poll interval. A request already running when the dashboard attaches has none, and its decode rate counts only the tokens seen being generated. Strata: the finished request's `prompt_ms`, the server's time reading the new prompt tokens (time spent queued is not in it) |
 | impossible tok/s samples | a displayed rate is finite, under 10⁶ (decode) / 10⁷ (prefill) tok/s, and (decode only) not above both 4× the median of the recently accepted samples of that server and that median + 20 tok/s; glitch polls are cut and the display holds the last real reading, six rejections in a row re-anchor to a genuinely faster engine |
 | tok/J | decode tok/s ÷ summed GPU power draw |
 | GPU energy, Wh/1k tok, cost | summed GPU board power (the same reading as tok/J) integrated over time by the trapezoid rule between GPU polls; an interval longer than 5 s between readings is not integrated. Wh/1k tok: energy drawn while the focused model was the only model working (prefill or decode), ÷ the tokens it generated over the same intervals. Cost: Wh × `--energy-price` per kWh |
 | temperature limits (alerts) | NVML `nvmlDeviceGetTemperatureThreshold`: the lower of `SLOWDOWN` and `GPU_MAX` for the die, `MEM_MAX` for the memory. Not available from `nvidia-smi --query-gpu`, AMD, Intel or Apple, where the alert falls back to its default |
-| cache hit | llama.cpp: `n_prompt_tokens_cache / n_prompt_tokens`. vLLM: the window's `prefix_cache_hits_total / prefix_cache_queries_total` delta — exact even when several requests share the poll window, since both counters move in the same scheduler step; a request row whose window held more than one request shows its own cached count as `—` instead of a blend. SGLang without `--enable-metrics` is unknown (shown as "—"). Strata: the finished request's `reused`, unknown ("—") while it runs |
+| cache hit | llama.cpp: `n_prompt_tokens_cache / n_prompt_tokens`. vLLM: the window's `prefix_cache_hits_total / prefix_cache_queries_total` delta — exact even when several requests share the poll window, since both counters move in the same scheduler step; a request row whose window held more than one request shows its own cached count as `—` instead of a blend. SGLang without `--enable-metrics` is unknown (shown as "—"). Strata: the finished request's `reused`, unknown ("—") while it runs. Splash: the change in `cache.reused_tokens` over the poll window in which the request started alone, else unknown ("—") |
 | expert tiers (Maya) | `tiers.now` from JSON `GET /metrics`: `vram_hit` (share of routed experts resident in VRAM), `ram_fetch`, `disk`, `promo`, `cpu` (experts per token), and `vram_used` / `vram_slots`, `ram_used` / `ram_slots`; the sparkline is `tiers.history`'s `vram_hit` |
 | request log | one record per `id_task`; averages from accumulated deltas |
 | util, VRAM, power, °C, clocks, fan, PCIe link | NVIDIA in-process NVML (`nvidia-smi --query-gpu=…` fallback), Intel `xpu-smi --query-gpu=…`, or Linux amdgpu sysfs and hwmon, every poll. NVIDIA additionally reports the memory temperature — NVML field value 82 on the in-process path, `temperature.memory` on the CLI one — shown as `mem 71°` beside the die temperature on cards whose driver reports the sensor (HBM parts such as the CMP 170HX it was verified on); it reads blank elsewhere. The clocks-event reasons badge is NVML `nvmlDeviceGetCurrentClocksEventReasons` (`…ClocksThrottleReasons` on drivers that predate the rename) in process, and `clocks_event_reasons.active` (else `clocks_throttle_reasons.active`) on the CLI, a bitmask decoded per `nvml.h`. On Intel, fan speed is the `xe` driver's hwmon tachometer (RPM); utilization that samples ~0 while clocks are boosted is reconstructed from the clock ratio and marked `~`; PCIe link and an unsupported temperature read blank. Unified-memory parts (NVIDIA GB10 / DGX Spark) report no device memory, fan or memory-busy counter at all: NVML stays the backend for the fields that *do* answer, and the memory bar relabels itself (see `VRAM weights vs KV` and Troubleshooting). AMD APUs (BC-250 / Cyan Skillfish, Strix Halo) are unified too but *measured*: the driver reports a 512 MiB VRAM carve-out plus a GTT heap spanning the shared RAM pool, and the backend shows the sum of both heaps as the `UNIFIED` pool — the same figures nvtop prints for an integrated GPU |
@@ -1215,6 +1215,58 @@ Rapid-MLX exposes three endpoints the dashboard uses:
 
 The expert panel stays `simulated`: Rapid-MLX does not currently export
 per-expert routing data, so expert routing is not available from this server.
+
+### Splash
+
+[Splash](https://github.com/incoai/splash) is an inference engine for Apple
+silicon. `splash serve` runs its launcher, which prepares the model and then
+execs, keeping its pid, into the HTTP server
+`python -m server.server MODEL_DIR --model ID --binary …/splash --port P`;
+that server starts the native engine (`splash serve-native …`) as a child
+and talks to it over pipes. The dashboard watches the server: it is
+recognised by `-m server.server` with a `splash` engine binary or a
+`serve-PORT.json` serve record, or, before the exec, by
+`install/launcher.py serve`. The name is the `--model` repository without
+its owner (`mlx-community/Qwen3.8-27B-4bit` reads `Qwen3.8-27B-4bit`), and
+the weights are the model directory the server was handed. The port is
+`--port`, else `SPLASH_PORT` in the launcher's environment, else 8000; a
+server on a UNIX socket (`--host unix:PATH`) has no port to poll. With
+`--endpoint`, `/v1/models` names it (`owned_by: "splash"`).
+
+Everything live comes from JSON `GET /status`, polled no faster than every
+400 ms:
+
+- **`active_requests`**: the dashboard follows one request, one decoding
+  first, then one reading its prompt, and stays on it until it ends; queued
+  requests hold no slot. `prompt_processed` counts a reused prefix as
+  read, so the prefix is taken from the cache counters instead
+  (`cache.prompt_tokens` and `reused_tokens`, which move as a request
+  starts): when exactly one request started between two polls, its reuse
+  is its own; otherwise it reads `—`.
+- **`metrics`**: the prefill rate is the engine's own, the change in
+  `prefill_input_tokens` over the change in `prefill_wall_ms` (GPU time),
+  so a reused prefix never counts as read. The `*_per_second` fields are
+  lifetime averages and are not used. The tokens a request made after the
+  last poll come from `decode_output_tokens` when it was the only one
+  running. DFlash2 drafting fills the speculative panel (titled `dflash2`)
+  from `drafted_tokens` and `accepted_draft_tokens`, with one verify step
+  per lane per decode cycle (`scheduler.decode_batches_by_width`).
+- **Memory**: on Apple silicon's `UNIFIED` bar, KV is the `kv` and `states`
+  accounts of `memory_governor.accounts` (allocated, not filled), weights
+  are the other accounts (`fixed`, which holds the weights the start
+  loaded, and pools such as streamed `experts`), and Metal's allocations
+  (`memory_actual.current_bytes`) beyond them are the rest.
+- **Context** is `maximum_context_tokens`, and the slots are
+  `memory_plan.budget.maximum_batch_width` (`--max-concurrent-requests`).
+
+While the engine loop is busy, Splash answers `/status` from its last
+snapshot (`transport.status_stale`); the dashboard skips those for up to
+3 s, since their counters have not moved. With `--api-key` (or
+`SPLASH_API_KEY`) `/status` needs the key: the launcher hands it to the
+server as `SPLASH_API_KEY`, which the dashboard reads from the server's
+environment when it runs as the same user, or pass it with `--api-key-file`.
+`/metrics` is Prometheus text under `splash_*` names; the dashboard does not
+read it. The expert panel stays `simulated`.
 
 ### Ollama
 
