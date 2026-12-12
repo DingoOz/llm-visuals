@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "ready": true,
+  "maximum_context_tokens": 131072,
+  "memory_pressure": "normal",
+  "thermal_state": "nominal",
+  "admission": {"waiting": 0, "waiting_memory": 0, "waiting_concurrency": 0},
+  "active_requests": [
+    {"id": 40, "phase": "prefill", "priority": "normal", "prompt_tokens": 8192, "prompt_processed": 4096, "generated_tokens": 0, "max_new_tokens": 2048, "age_ms": 1840.5},
+    {"id": 41, "phase": "decode", "priority": "normal", "prompt_tokens": 2048, "prompt_processed": 2048, "generated_tokens": 212, "max_new_tokens": 4096, "age_ms": 9120.25},
+    {"id": 42, "phase": "queued", "priority": "normal", "prompt_tokens": 512, "prompt_processed": 0, "generated_tokens": 0, "max_new_tokens": 256, "age_ms": 120.0}
+  ],
+  "requests": {"submitted": 43, "completed": 39, "cancelled": 1, "timed_out": 0, "failed": 0},
+  "metrics": {
+    "ttft_ms": {"p50": 412.5, "p95": 2210.0, "samples": 40},
+    "itl_ms": {"p50": 21.0, "p95": 38.5, "samples": 9100},
+    "decode_gap_causes": {
+      "prefill_unit": {"gaps": 14, "ms": 980.0},
+      "claim_wait": {"gaps": 0, "ms": 0.0},
+      "ssd_read": {"gaps": 31, "ms": 1610.5},
+      "pool_release": {"gaps": 0, "ms": 0.0},
+      "replan": {"gaps": 2, "ms": 75.0},
+      "other": {"gaps": 3, "ms": 40.0},
+      "prefill_ms": 930.0
+    },
+    "prefill_input_tokens": 96000,
+    "prefill_wall_ms": 48000.0,
+    "prefill_tokens_per_second": 2000.0,
+    "decode_output_tokens": 18340,
+    "decode_wall_ms": 305000.0,
+    "decode_cycle_ms": 318000.0,
+    "decode_tokens_per_second": 60.13,
+    "drafted_tokens": 21000,
+    "accepted_draft_tokens": 13230,
+    "draft_acceptance_rate": 0.63,
+    "capacity_failures": 0,
+    "metal_failures": 0
+  },
+  "scheduler": {
+    "decode_batches": 2100,
+    "decode_batches_by_width": {"b1": 900, "b2": 1200, "b3": 0, "b4": 0},
+    "decode_gap_target_ms": 60.0,
+    "prefill_units": 210,
+    "replans": 2
+  },
+  "cache": {
+    "hits": 31,
+    "cold_misses": 9,
+    "hit_rate": 0.775,
+    "prompt_tokens": 182000,
+    "reused_tokens": 86000,
+    "reused_disk_tokens": 12000,
+    "token_hit_rate": 0.4725
+  },
+  "memory_actual": {"allocated_bytes": 15971909632, "current_bytes": 15971909632, "peak_bytes": 16508780544},
+  "memory_governor": {
+    "accounts": [
+      {"name": "fixed", "floor_bytes": 9663676416, "current_bytes": 9663676416, "cap_bytes": 9663676416, "unit_bytes": 0, "grows": 0, "shrinks": 0},
+      {"name": "experts", "floor_bytes": 1073741824, "current_bytes": 3221225472, "cap_bytes": 4294967296, "unit_bytes": 268435456, "grows": 8, "shrinks": 0},
+      {"name": "kv", "floor_bytes": 268435456, "current_bytes": 2147483648, "cap_bytes": 4294967296, "unit_bytes": 134217728, "grows": 14, "shrinks": 0},
+      {"name": "states", "floor_bytes": 0, "current_bytes": 402653184, "cap_bytes": 805306368, "unit_bytes": 67108864, "grows": 6, "shrinks": 0}
+    ],
+    "owed": {"transfers": 0, "bytes": 0, "to_claims_bytes": 0, "oldest_ms": 0},
+    "claims": {"waiting": 0, "bytes": 0, "oldest_ms": 0}
+  },
+  "memory_plan": {"budget": {"maximum_batch_width": 4, "concurrent_requests": 4}},
+  "capabilities": {"max_context_tokens": 131072},
+  "transport": {"ready": true, "recovering": false, "stopped": false, "pending": 3, "pending_limit": 16, "restarts": 0, "status_stale": false, "status_age_ms": 0.0},
+  "instance": {"id": "c0ffee", "pid": 4242, "model": "unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M", "host": "127.0.0.1", "port": 8000, "started_at": 1765500000.0}
+}

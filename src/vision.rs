@@ -455,6 +455,7 @@ pub fn hf_config_has_vision(config: &serde_json::Value) -> bool {
 
 /// Environment block of a process (`/proc/<pid>/environ`). Empty when it is
 /// unreadable (another user's process, or no /proc).
+#[cfg(target_os = "linux")]
 pub fn read_environ(pid: u32) -> HashMap<String, String> {
     if pid == 0 {
         return HashMap::new();
@@ -464,6 +465,38 @@ pub fn read_environ(pid: u32) -> HashMap<String, String> {
         .unwrap_or_default()
 }
 
+/// Environment of a process, through sysinfo where there is no /proc
+/// (macOS reads it from the process's arguments block, this user's processes
+/// only). Empty when it is unreadable.
+#[cfg(not(target_os = "linux"))]
+pub fn read_environ(pid: u32) -> HashMap<String, String> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    if pid == 0 {
+        return HashMap::new();
+    }
+    let pid = Pid::from_u32(pid);
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
+    );
+    sys.process(pid)
+        .map(|p| {
+            p.environ()
+                .iter()
+                .filter_map(|kv| {
+                    let kv = kv.to_string_lossy();
+                    let (k, v) = kv.split_once('=')?;
+                    Some((k.to_string(), v.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A `/proc/<pid>/environ` block: `KEY=VALUE` entries split by NULs.
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_environ(block: &str) -> HashMap<String, String> {
     block
         .split('\0')
