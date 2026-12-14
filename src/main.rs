@@ -1271,7 +1271,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // The GPU details screen (`g`): collected only while it is open.
-    let (gpu_info_open, gpu_info_open_rx) = tokio::sync::watch::channel(false);
+    let (gpu_info_open, gpu_info_open_rx) =
+        tokio::sync::watch::channel(args.view_mode() == ViewMode::Gpus);
     let (gpu_info_tx, mut gpu_info_rx) = mpsc::channel::<gpuinfo::GpuInfo>(4);
     if !args.demo && replay.is_none() {
         gpuinfo::spawn(nvml_host.clone(), gpu_info_open_rx, gpu_info_tx);
@@ -1355,7 +1356,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // GPU energy is a box total, like the cards it is read from.
     let mut gpu_energy = energy::GpuEnergy::default();
 
-    let mut view_mode = ViewMode::All;
+    let mut view_mode = args.view_mode();
     let mut camera = landscape::Camera::new();
     let mut idle_frame = 0u8;
     let mut last_frame = Instant::now();
@@ -1530,6 +1531,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             || new.max_models != args.max_models
                                             || new.pid != args.pid);
                                     let gpu_changed = new.gpu != args.gpu;
+                                    if new.view_mode() != args.view_mode() {
+                                        view_mode = new.view_mode();
+                                    }
                                     args = new;
                                     alert_mode = alert_mode_for(&args, replay.is_some());
                                     alert_state.set_limits(args.alert_limits());

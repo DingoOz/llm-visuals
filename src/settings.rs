@@ -6,7 +6,7 @@
 //! command line still wins.
 
 use crate::colors::THEME_NAMES;
-use crate::config::Args;
+use crate::config::{Args, VIEW_NAMES};
 use clap::Parser;
 use crossterm::event::{KeyCode, KeyEvent};
 use std::collections::BTreeMap;
@@ -220,6 +220,13 @@ impl SettingsForm {
                 Kind::Choice(&["auto", "truecolor", "256"]),
                 args.color.clone(),
                 "auto detects truecolor from the terminal; force it if colours look flat".into(),
+            ),
+            field(
+                "Default view",
+                "view",
+                Kind::Choice(VIEW_NAMES),
+                args.view.clone(),
+                "Initial dashboard view at launch (also switched by a/p/h/m/e/u/b/v/g)".into(),
             ),
             field(
                 "Poll interval (ms)",
@@ -657,5 +664,31 @@ mod tests {
         form.fields[ep_idx].value = "".into();
         merge(&mut saved, form.flags(), defaults.flags());
         assert!(!saved.contains_key("endpoint"));
+    }
+
+    #[test]
+    fn view_setting_cycles_resolves_and_drops_default() {
+        use crate::config::ViewMode;
+
+        let launch = argv(&[APP]);
+        let args = Args::try_parse_from(&launch).unwrap();
+        let defaults = SettingsForm::new(&args);
+        let mut form = SettingsForm::new(&args);
+        let view_idx = form.fields.iter().position(|f| f.flag == "view").unwrap();
+
+        form.selected = view_idx;
+        form.cycle(1);
+        assert_eq!(form.fields[view_idx].value, "perf");
+        let resolved = form.resolve(&launch).unwrap();
+        assert_eq!(resolved.view_mode(), ViewMode::Perf);
+
+        let mut saved = Saved::new();
+        form.fields[view_idx].value = "gpus".into();
+        merge(&mut saved, form.flags(), defaults.flags());
+        assert_eq!(saved.get("view").map(String::as_str), Some("gpus"));
+
+        form.fields[view_idx].value = "dashboard".into();
+        merge(&mut saved, form.flags(), defaults.flags());
+        assert!(!saved.contains_key("view"));
     }
 }
