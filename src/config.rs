@@ -24,19 +24,55 @@ pub enum ViewMode {
     Gpus,
 }
 
+pub const VIEW_NAMES: &[&str] = &[
+    "dashboard",
+    "perf",
+    "layers",
+    "moe",
+    "landscape",
+    "balance",
+    "bandwidth",
+    "models",
+    "gpus",
+];
+
+impl ViewMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ViewMode::All => "dashboard",
+            ViewMode::Perf => "perf",
+            ViewMode::Heatmap => "layers",
+            ViewMode::MoE => "moe",
+            ViewMode::Landscape => "landscape",
+            ViewMode::Balance => "balance",
+            ViewMode::Bandwidth => "bandwidth",
+            ViewMode::Models => "models",
+            ViewMode::Gpus => "gpus",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dashboard" | "all" => Ok(ViewMode::All),
+            "perf" => Ok(ViewMode::Perf),
+            "layers" | "heatmap" => Ok(ViewMode::Heatmap),
+            "moe" | "experts" => Ok(ViewMode::MoE),
+            "landscape" | "3d" => Ok(ViewMode::Landscape),
+            "balance" => Ok(ViewMode::Balance),
+            "bandwidth" => Ok(ViewMode::Bandwidth),
+            "models" | "compare" => Ok(ViewMode::Models),
+            "gpus" => Ok(ViewMode::Gpus),
+            _ => Err(format!(
+                "`{s}` is not a view (expected one of: {})",
+                VIEW_NAMES.join(", ")
+            )),
+        }
+    }
+}
+
 impl std::fmt::Display for ViewMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ViewMode::All => write!(f, "dashboard"),
-            ViewMode::Perf => write!(f, "perf"),
-            ViewMode::Heatmap => write!(f, "layers"),
-            ViewMode::MoE => write!(f, "moe"),
-            ViewMode::Landscape => write!(f, "landscape"),
-            ViewMode::Balance => write!(f, "balance"),
-            ViewMode::Bandwidth => write!(f, "bandwidth"),
-            ViewMode::Models => write!(f, "models"),
-            ViewMode::Gpus => write!(f, "gpus"),
-        }
+        f.write_str(self.as_str())
     }
 }
 
@@ -76,6 +112,11 @@ pub struct Args {
     /// Colour depth: auto, truecolor, 256
     #[arg(long, default_value = "auto")]
     pub color: String,
+
+    /// Initial dashboard view: dashboard, perf, layers, moe, landscape,
+    /// balance, bandwidth, models, gpus (aliases: all, heatmap, experts, 3d, compare)
+    #[arg(long, default_value = "dashboard", value_parser = parse_view)]
+    pub view: String,
 
     /// Sliding window of token columns to keep on screen
     #[arg(long, default_value_t = 80)]
@@ -443,6 +484,11 @@ impl Args {
             .filter_map(|s| s.trim().parse::<usize>().ok())
             .collect()
     }
+
+    /// Initial view selected by `--view`.
+    pub fn view_mode(&self) -> ViewMode {
+        ViewMode::parse(&self.view).unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -533,6 +579,39 @@ mod tests {
         let res = Args::resolve_endpoint(Some("   "), "auto", Some("   "));
         assert_eq!(res, None);
     }
+
+    #[test]
+    fn view_flag_parses_canonical_names_and_aliases() {
+        let def = Args::try_parse_from(["llm-visuals"]).unwrap();
+        assert_eq!(def.view, "dashboard");
+        assert_eq!(def.view_mode(), ViewMode::All);
+
+        for name in VIEW_NAMES {
+            let a = Args::try_parse_from(["llm-visuals", "--view", name]).unwrap();
+            assert_eq!(a.view, *name);
+            assert_eq!(a.view_mode().as_str(), *name);
+        }
+
+        let aliases = [
+            ("all", "dashboard", ViewMode::All),
+            ("heatmap", "layers", ViewMode::Heatmap),
+            ("experts", "moe", ViewMode::MoE),
+            ("3d", "landscape", ViewMode::Landscape),
+            ("compare", "models", ViewMode::Models),
+            (" GPUs ", "gpus", ViewMode::Gpus),
+        ];
+        for (input, canonical, expected) in aliases {
+            let a = Args::try_parse_from(["llm-visuals", "--view", input]).unwrap();
+            assert_eq!(a.view, canonical, "{input}");
+            assert_eq!(a.view_mode(), expected, "{input}");
+        }
+
+        assert!(Args::try_parse_from(["llm-visuals", "--view=invalid"]).is_err());
+    }
+}
+
+fn parse_view(s: &str) -> Result<String, String> {
+    ViewMode::parse(s).map(|v| v.as_str().to_string())
 }
 
 /// A price is a finite, non-negative number; clap's plain f64 parser would

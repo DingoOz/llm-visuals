@@ -1284,6 +1284,7 @@ acceptance is not available for its models.
 --api-key-file PATH  bearer token file for inference-server HTTP requests
 --color auto|truecolor|256
 --theme defrag|neon|fire|ocean|monochrome|braille
+--view dashboard     initial view: dashboard|perf|layers|moe|landscape|balance|bandwidth|models|gpus
 --max-layers N, --max-heads N     caps for the attention view
 --log-db auto|off|FILE  SQLite log of samples and requests (default: auto)
 --log-every 1.0      seconds between --log-db sample rows
