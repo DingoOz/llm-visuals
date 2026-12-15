@@ -99,55 +99,61 @@ pub fn read_info(path: &Path) -> Result<GgufInfo, String> {
         }
     }
 
-    let architecture = kv_str(&map, "general.architecture").unwrap_or_default();
+    Ok(info_from_kv(&map, path))
+}
+
+/// The architecture fields every reader shares: a GGUF header and a
+/// `.basalt` pack's `meta` section both end up as this key-value map.
+fn info_from_kv(map: &[(String, Val)], path: &Path) -> GgufInfo {
+    let architecture = kv_str(map, "general.architecture").unwrap_or_default();
     let prefix = if architecture.is_empty() {
         String::new()
     } else {
         format!("{architecture}.")
     };
 
-    let n_layers = kv_usize(&map, &format!("{prefix}block_count"))
-        .or_else(|| kv_usize(&map, "llama.block_count"))
+    let n_layers = kv_usize(map, &format!("{prefix}block_count"))
+        .or_else(|| kv_usize(map, "llama.block_count"))
         .unwrap_or(0);
     // Per-layer head counts (Hy4-Flash mixes 32- and 64-head layers) come as
     // an array; the widest layer stands for the model.
-    let n_heads = kv_usize(&map, &format!("{prefix}attention.head_count"))
+    let n_heads = kv_usize(map, &format!("{prefix}attention.head_count"))
         .or_else(|| {
-            kv_arr(&map, &format!("{prefix}attention.head_count"))
+            kv_arr(map, &format!("{prefix}attention.head_count"))
                 .into_iter()
                 .max()
                 .map(|n| n as usize)
         })
         .unwrap_or(0);
-    let n_kv_heads = kv_usize(&map, &format!("{prefix}attention.head_count_kv")).unwrap_or(n_heads);
-    let n_experts = kv_usize(&map, &format!("{prefix}expert_count")).unwrap_or(0);
-    let n_experts_used = kv_usize(&map, &format!("{prefix}expert_used_count")).unwrap_or(0);
-    let ctx_train = kv_usize(&map, &format!("{prefix}context_length")).unwrap_or(0);
-    let n_embd = kv_usize(&map, &format!("{prefix}embedding_length")).unwrap_or(0);
-    let n_mtp = kv_usize(&map, &format!("{prefix}nextn_predict_layers")).unwrap_or(0);
-    let engram = kv_usize(&map, &format!("{prefix}ple.ngram_size"))
+    let n_kv_heads = kv_usize(map, &format!("{prefix}attention.head_count_kv")).unwrap_or(n_heads);
+    let n_experts = kv_usize(map, &format!("{prefix}expert_count")).unwrap_or(0);
+    let n_experts_used = kv_usize(map, &format!("{prefix}expert_used_count")).unwrap_or(0);
+    let ctx_train = kv_usize(map, &format!("{prefix}context_length")).unwrap_or(0);
+    let n_embd = kv_usize(map, &format!("{prefix}embedding_length")).unwrap_or(0);
+    let n_mtp = kv_usize(map, &format!("{prefix}nextn_predict_layers")).unwrap_or(0);
+    let engram = kv_usize(map, &format!("{prefix}ple.ngram_size"))
         .filter(|&n| n > 0)
         .map(|ngram_size| Engram {
-            layers: kv_arr(&map, &format!("{prefix}ple.layers"))
+            layers: kv_arr(map, &format!("{prefix}ple.layers"))
                 .into_iter()
                 .map(|v| v as usize)
                 .collect(),
             ngram_size,
-            heads_per_ngram: kv_usize(&map, &format!("{prefix}ple.heads_per_ngram")).unwrap_or(0),
-            n_slots: kv_arr(&map, &format!("{prefix}ple.head_vocab_sizes"))
+            heads_per_ngram: kv_usize(map, &format!("{prefix}ple.heads_per_ngram")).unwrap_or(0),
+            n_slots: kv_arr(map, &format!("{prefix}ple.head_vocab_sizes"))
                 .iter()
                 .sum(),
-            dim: kv_usize(&map, &format!("{prefix}embedding_length_per_layer_input")).unwrap_or(0),
+            dim: kv_usize(map, &format!("{prefix}embedding_length_per_layer_input")).unwrap_or(0),
         });
-    let name = kv_str(&map, "general.name")
-        .or_else(|| kv_str(&map, "general.basename"))
+    let name = kv_str(map, "general.name")
+        .or_else(|| kv_str(map, "general.basename"))
         .unwrap_or_else(|| {
             path.file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default()
         });
 
-    Ok(GgufInfo {
+    GgufInfo {
         name,
         architecture,
         n_layers,
@@ -161,7 +167,93 @@ pub fn read_info(path: &Path) -> Result<GgufInfo, String> {
         engram,
         quant: None,
         layer_loop: None,
-    })
+    }
+}
+
+/// A `.basalt` pack (BASALTMF v2) keeps the same architecture key-values a
+/// GGUF header would, flattened into the `meta` section's JSON under
+/// `gguf_kv`. Read them so the layers/experts panels fill for Basalt
+/// servers, whose command line never names the pack.
+pub fn read_basalt_meta(path: &Path) -> Result<GgufInfo, String> {
+    let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut head = [0u8; 64];
+    f.read_exact(&mut head).map_err(|e| e.to_string())?;
+    if &head[..8] != b"BASALTMF" {
+        return Err("not a BASALTMF file".into());
+    }
+    let version = u32::from_le_bytes(head[8..12].try_into().unwrap());
+    if version != 2 {
+        return Err(format!("unsupported BASALTMF version {version}"));
+    }
+    let n_sections = u32::from_le_bytes(head[12..16].try_into().unwrap());
+    // The section table follows the header: 128-byte entries of
+    // (name[64], offset u64, size u64, sha256[32], reserved[16]).
+    let mut meta: Option<(u64, u64)> = None;
+    for i in 0..n_sections {
+        let mut entry = [0u8; 128];
+        f.seek(SeekFrom::Start(64 + i as u64 * 128))
+            .map_err(|e| e.to_string())?;
+        f.read_exact(&mut entry).map_err(|e| e.to_string())?;
+        let name = String::from_utf8_lossy(&entry[..64]);
+        if name.trim_end_matches('\0') == "meta" {
+            let off = u64::from_le_bytes(entry[64..72].try_into().unwrap());
+            let size = u64::from_le_bytes(entry[72..80].try_into().unwrap());
+            meta = Some((off, size));
+            break;
+        }
+    }
+    let (off, size) = meta.ok_or("BASALTMF file has no meta section")?;
+    let mut buf = vec![0u8; size as usize];
+    f.seek(SeekFrom::Start(off)).map_err(|e| e.to_string())?;
+    f.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_slice(&buf).map_err(|e| e.to_string())?;
+    let kv = v
+        .get("gguf_kv")
+        .and_then(|g| g.as_object())
+        .ok_or("meta section has no gguf_kv object")?;
+    let mut map = Vec::with_capacity(kv.len());
+    for (k, val) in kv {
+        // Tokenizer tables are huge and say nothing about the architecture.
+        if k.starts_with("tokenizer.") {
+            continue;
+        }
+        map.push((k.clone(), json_val(val)));
+    }
+    Ok(info_from_kv(&map, path))
+}
+
+fn json_val(v: &serde_json::Value) -> Val {
+    use serde_json::Value as J;
+    match v {
+        J::String(s) => Val::S(s.clone()),
+        J::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                Val::U(u)
+            } else if let Some(i) = n.as_i64() {
+                Val::I(i)
+            } else {
+                Val::F(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        J::Bool(b) => Val::B(*b),
+        J::Array(a) if a.len() <= 256 => {
+            let mut out = Vec::with_capacity(a.len());
+            for x in a {
+                match x {
+                    J::Number(n) => {
+                        if let Some(u) = n.as_u64() {
+                            out.push(u)
+                        } else if let Some(i) = n.as_i64() {
+                            out.push(i.max(0) as u64)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Val::Arr(out)
+        }
+        _ => Val::Other,
+    }
 }
 
 /// Where the bytes of a GGUF live: total, expert (MoE) tensors, the token
@@ -506,7 +598,7 @@ pub fn skip_rest(f: &mut File) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -675,5 +767,85 @@ mod tests {
         };
         assert_eq!(t.active_bytes_per_token(0, 0), 950);
         assert_eq!(t.active_bytes_per_token(256, 8), 150 + 25);
+    }
+
+    /// A minimal BASALTMF v2 pack: 64-byte header, one section table entry,
+    /// then the `meta` JSON. Mirrors `tools/model_file.py`'s layout.
+    pub(crate) fn write_basalt_pack(path: &Path, meta: &serde_json::Value) {
+        let json = serde_json::to_vec(meta).unwrap();
+        let data_off = 64 + 128;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"BASALTMF");
+        b.extend_from_slice(&2u32.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&(data_off + json.len() as u64).to_le_bytes());
+        b.extend_from_slice(&[0u8; 40]);
+        let mut name = [0u8; 64];
+        name[..4].copy_from_slice(b"meta");
+        b.extend_from_slice(&name);
+        b.extend_from_slice(&(data_off as u64).to_le_bytes());
+        b.extend_from_slice(&(json.len() as u64).to_le_bytes());
+        b.extend_from_slice(&[0u8; 32]);
+        b.extend_from_slice(&[0u8; 16]);
+        b.extend_from_slice(&json);
+        std::fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn basalt_pack_meta_feeds_the_same_panels() {
+        let dir = std::env::temp_dir().join(format!("llmv-basalt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.basalt");
+        write_basalt_pack(
+            &path,
+            &serde_json::json!({
+                "format": "basalt",
+                "version": 2,
+                "gguf_kv": {
+                    "general.architecture": "qwen4exp",
+                    "general.name": "T 35B",
+                    "qwen4exp.block_count": 40,
+                    "qwen4exp.expert_count": 256,
+                    "qwen4exp.expert_used_count": 8,
+                    "qwen4exp.attention.head_count": 16,
+                    "qwen4exp.attention.head_count_kv": 2,
+                    "qwen4exp.context_length": 1048576,
+                    "qwen4exp.embedding_length": 2048,
+                    "qwen4exp.ple.ngram_size": 3,
+                    "qwen4exp.ple.layers": [1],
+                    "qwen4exp.ple.heads_per_ngram": 8,
+                    "qwen4exp.ple.head_vocab_sizes": [100, 200],
+                    "qwen4exp.embedding_length_per_layer_input": 128,
+                    "tokenizer.ggml.model": "bpe"
+                }
+            }),
+        );
+        let info = read_basalt_meta(&path).expect("basalt meta");
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(info.architecture, "qwen4exp");
+        assert_eq!(info.name, "T 35B");
+        assert_eq!(info.n_layers, 40);
+        assert_eq!(info.n_heads, 16);
+        assert_eq!(info.n_kv_heads, 2);
+        assert_eq!(info.n_experts, 256);
+        assert_eq!(info.n_experts_used, 8);
+        assert!(info.is_moe());
+        assert_eq!(info.ctx_train, 1048576);
+        let e = info.engram.expect("engram");
+        assert_eq!(e.ngram_size, 3);
+        assert_eq!(e.layers, vec![1]);
+        assert_eq!(e.heads_per_ngram, 8);
+        assert_eq!(e.n_slots, 300);
+        assert_eq!(e.dim, 128);
+    }
+
+    #[test]
+    fn basalt_pack_rejects_foreign_files() {
+        let dir = std::env::temp_dir().join(format!("llmv-basalt2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x.basalt");
+        std::fs::write(&path, b"NOTBASALTMF....").unwrap();
+        assert!(read_basalt_meta(&path).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -146,25 +146,38 @@ impl DetectedModel {
 
 /// Populate model identity and tensor metadata after a model path is learned
 /// from somewhere other than the process command line (for example llama.cpp
-/// `/props` when the server was launched with `-hf`).
+/// `/props` when the server was launched with `-hf`, or Basalt's `/props`
+/// naming a `.basalt` pack).
 pub fn load_gguf_metadata(model: &mut DetectedModel, path: PathBuf) {
     let path = resolve_model_path(model.pid, &path, &model.name);
     model.path = Some(path.clone());
     // An Ollama blob is a GGUF under its content hash, with no extension.
-    if path.extension().and_then(|e| e.to_str()) != Some("gguf") && !crate::ollama::is_blob(&path) {
+    // A `.basalt` pack is BASALTMF: its `meta` section carries the same
+    // architecture key-values a GGUF header would.
+    let ext = path.extension().and_then(|e| e.to_str());
+    if ext != Some("gguf") && ext != Some("basalt") && !crate::ollama::is_blob(&path) {
         return;
     }
-    if let Ok(info) = gguf::read_info(&path) {
+    let info = if ext == Some("basalt") {
+        gguf::read_basalt_meta(&path)
+    } else {
+        gguf::read_info(&path)
+    };
+    if let Ok(info) = info {
         if model.name.starts_with('[') || model.name == "llama-server" || model.name.is_empty() {
             model.name = info.name.clone();
         }
         model.gguf = Some(info);
-        match gguf::read_tensor_table(&path) {
-            Ok(table) => {
-                model.offload = offload_for(model, &table);
-                model.tensors = Some(gguf::summarize_tensors(&table));
+        // The tensor table is a GGUF concept; a BASALTMF pack's sections are
+        // not tensors, so only GGUF-shaped files get one.
+        if ext != Some("basalt") {
+            match gguf::read_tensor_table(&path) {
+                Ok(table) => {
+                    model.offload = offload_for(model, &table);
+                    model.tensors = Some(gguf::summarize_tensors(&table));
+                }
+                Err(_) => model.tensors = None,
             }
-            Err(_) => model.tensors = None,
         }
     }
 }
@@ -3465,6 +3478,63 @@ mod tests {
         };
         assert_eq!(m.key(), (7000_u32) | 0x8000_0000);
         assert_eq!(format!("{m}"), "test-model (:7000 · vllm · GPU ? · 0 MB)");
+    }
+
+    #[test]
+    fn basalt_pack_metadata_loads_like_a_gguf() {
+        let dir = std::env::temp_dir().join(format!("llmv-md-basalt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.basalt");
+        crate::gguf::tests::write_basalt_pack(
+            &path,
+            &serde_json::json!({
+                "format": "basalt",
+                "version": 2,
+                "gguf_kv": {
+                    "general.architecture": "qwen4exp",
+                    "general.name": "T 35B",
+                    "qwen4exp.block_count": 40,
+                    "qwen4exp.expert_count": 256,
+                    "qwen4exp.expert_used_count": 8,
+                    "qwen4exp.attention.head_count": 16,
+                    "qwen4exp.attention.head_count_kv": 2,
+                    "qwen4exp.context_length": 1048576,
+                    "qwen4exp.embedding_length": 2048
+                }
+            }),
+        );
+        let mut m = DetectedModel {
+            name: "qwen4".into(),
+            path: None,
+            pid: 0,
+            process_name: "basalt".into(),
+            engine: "basalt".into(),
+            gpu_indices: vec![0],
+            mem_used_mb: 0,
+            host: "127.0.0.1".into(),
+            port: Some(30000),
+            ctx_max: None,
+            spec_type: None,
+            n_gpu_layers: None,
+            tensor_split: vec![],
+            cmdline: String::new(),
+            gguf: None,
+            tensors: None,
+            offload: None,
+            vision: None,
+            api_key: None,
+        };
+        super::load_gguf_metadata(&mut m, path.clone());
+        std::fs::remove_dir_all(&dir).ok();
+        let g = m.gguf.as_ref().expect("basalt meta loaded");
+        assert_eq!(g.n_layers, 40);
+        assert_eq!(g.n_experts, 256);
+        assert_eq!(g.n_experts_used, 8);
+        assert_eq!(m.n_heads(), 16);
+        assert_eq!(m.ctx_max, None);
+        // A BASALTMF pack has no GGUF tensor table to summarise.
+        assert!(m.tensors.is_none());
+        assert_eq!(m.path.as_deref(), Some(path.as_path()));
     }
 
     #[test]
