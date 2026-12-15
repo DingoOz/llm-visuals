@@ -83,7 +83,8 @@ pub struct StrataMetrics {
     pub max_context: usize,
     /// `idle`, `unloaded`, `reading` (prefill) or `generating`.
     pub state: String,
-    /// Batch slots (`live.parallel`); 0 when the engine runs one sequence.
+    /// Batch slots (`live.parallel`; Basalt: `live.slots.total`); 0 when the
+    /// engine runs one sequence.
     pub parallel: usize,
     /// Requests in flight together (`live.running`, batching engines only).
     pub running: usize,
@@ -354,8 +355,15 @@ pub fn parse_metrics(body: &str) -> Option<StrataMetrics> {
             .or_else(|| usize_at(engine, "context"))
             .unwrap_or(0),
         state,
-        parallel: usize_at(live, "parallel").unwrap_or(0),
-        running: usize_at(live, "running").unwrap_or(0),
+        // Basalt dropped `parallel` for continuous batching and reports its
+        // batch as `live.slots {total, active}`; the flat keys stay first so
+        // Strata and Maya documents parse exactly as before.
+        parallel: usize_at(live, "parallel")
+            .or_else(|| usize_at(live.get("slots")?, "total"))
+            .unwrap_or(0),
+        running: usize_at(live, "running")
+            .or_else(|| usize_at(live.get("slots")?, "active"))
+            .unwrap_or(0),
         queued: usize_at(live, "queued").unwrap_or(0),
         prompt_tokens: usize_at(live, "prompt_tokens").unwrap_or(0),
         prompt_read: usize_at(live, "prompt_read"),
@@ -1035,7 +1043,8 @@ mod tests {
         .unwrap();
         assert!(h.basalt && !h.maya);
         let body = r#"{"engine":{"model":"ink","max_context":262144,"spec":8,"mtp_max":0},
-            "live":{"state":"generating","prompt_tokens":1000,"generated":40,"prefill_tok_s_mean":2000.0},
+            "live":{"state":"generating","prompt_tokens":1000,"generated":40,"prefill_tok_s_mean":2000.0,
+                    "slots":{"total":32,"active":3,"queue_depth":0}},
             "requests":[{"prompt_tokens":900,"reused":800,"output_tokens":100,"prompt_ms":50.0,
                           "decode_tok_s":200.0,"drafts_offered":80,"drafts_accepted":60},
                          {"prompt_tokens":500,"reused":0,"output_tokens":50,"prompt_ms":40.0,
@@ -1053,6 +1062,8 @@ mod tests {
         let s = live_stats(&m);
         assert_eq!(s.spec_types, "dspark");
         assert_eq!(s.spec_depth, 8);
+        // Basalt's `live.slots` feeds the batch view: 3 of 32 slots busy.
+        assert_eq!((s.n_slots, s.slots_busy), (32, 3));
         let mut a = StrataAdapter::default();
         a.observe(&m);
         let sp = a.basalt_spec().unwrap();
