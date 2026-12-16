@@ -262,6 +262,7 @@ impl Renderer {
             Phase::Idle => (pal::TEXT_DIM, "IDLE"),
             Phase::Prefill => (pal::MAGENTA, "PRF"),
             Phase::Decode => (pal::CYAN, "DEC"),
+            Phase::Busy => (pal::AMBER, "BSY"),
         };
         let spin = if phase == Phase::Idle {
             "●"
@@ -861,6 +862,7 @@ impl Renderer {
             Phase::Idle => (pal::TEXT_MUTED, "IDLE"),
             Phase::Prefill => (pal::MAGENTA, "PREFILL"),
             Phase::Decode => (pal::CYAN, "DECODE"),
+            Phase::Busy => (pal::AMBER, "BUSY"),
         };
         let glow = if phase == Phase::Idle {
             0.55
@@ -1152,7 +1154,9 @@ impl Renderer {
         let w = inner.width as usize;
         let h = inner.height as usize;
         let mut lines: Vec<Line> = Vec::with_capacity(h);
-        if d.live.ollama.as_ref().is_some_and(|o| !o.counters) {
+        if d.live.ollama.as_ref().is_some_and(|o| !o.counters)
+            || d.detected.is_some_and(|m| m.engine == "mlx_lm")
+        {
             self.render_no_counters(frame, inner, d);
             return;
         }
@@ -1316,7 +1320,10 @@ impl Renderer {
         let legacy = d
             .detected
             .is_some_and(|m| ollama::is_legacy_runner(&m.cmdline));
-        let why = if legacy {
+        let mlx = d.detected.is_some_and(|m| m.engine == "mlx_lm");
+        let why = if mlx {
+            "MLX-LM's server keeps no token counters; the model, its weights and the GPU are still read"
+        } else if legacy {
             "this Ollama's runner has no token counters; newer releases run llama-server, which does"
         } else {
             "Ollama's API has no token counters, and the llama-server runner that has them is not visible from here"
@@ -3440,7 +3447,14 @@ impl Renderer {
                 Style::default().fg(pal::c(pal::GREEN)),
             ));
             spans.push(Span::styled(
-                format!("{:>14}", fmt_rate(r.avg_prefill_tps())),
+                format!(
+                    "{:>14}",
+                    if r.prefill_unknown() {
+                        "—".to_string()
+                    } else {
+                        fmt_rate(r.avg_prefill_tps())
+                    }
+                ),
                 Style::default().fg(pal::c(pal::MAGENTA)),
             ));
             spans.push(Span::styled(
@@ -4432,6 +4446,7 @@ fn phase_badge(phase: Phase) -> ((u8, u8, u8), &'static str) {
         Phase::Idle => (pal::TEXT_MUTED, "idle"),
         Phase::Prefill => (pal::MAGENTA, "prefill"),
         Phase::Decode => (pal::CYAN, "decode"),
+        Phase::Busy => (pal::AMBER, "busy"),
     }
 }
 

@@ -44,6 +44,11 @@ pub struct RequestRecord {
     /// the tokens it had decoded by then. Its first token came before the
     /// watching did, and its rate counts only the tokens that were watched.
     pub attached_after: Option<usize>,
+    /// The server counted this request's tokens only when it ended
+    /// ([`LiveStats::phase_unknown`]): the polls saw neither its first token
+    /// nor its prefill, so only the server's own timings say anything about
+    /// them.
+    pub counted_at_end: bool,
 }
 
 impl RequestRecord {
@@ -65,6 +70,7 @@ impl RequestRecord {
             decode_secs: 0.0,
             peak_decode_tps: 0.0,
             attached_after: None,
+            counted_at_end: s.phase_unknown,
         }
     }
 
@@ -76,10 +82,16 @@ impl RequestRecord {
         if let Some(secs) = self.ttft {
             return Some(Duration::from_secs_f64(secs as f64));
         }
-        if self.attached_after.is_some() {
+        if self.attached_after.is_some() || self.counted_at_end {
             return None;
         }
         self.first_token.map(|t| t - self.started)
+    }
+
+    /// No prefill rate can be given: the server counted the prompt without
+    /// timing it (TGI), and the polls did not see it being read.
+    pub fn prefill_unknown(&self) -> bool {
+        self.counted_at_end && self.measured_prefill_tps.is_none() && self.ttft.is_none()
     }
 
     pub fn duration(&self, now: Instant) -> Duration {
@@ -118,6 +130,9 @@ impl RequestRecord {
                 return self.prefill_tokens as f32 / ttft;
             }
         }
+        if self.counted_at_end {
+            return 0.0;
+        }
         if self.prefill_secs > 0.05 {
             self.prefill_tokens as f32 / self.prefill_secs
         } else {
@@ -145,6 +160,9 @@ pub enum Phase {
     Idle,
     Prefill,
     Decode,
+    /// Working, but the server does not say on what until the request ends
+    /// ([`crate::observe::LiveStats::phase_unknown`]).
+    Busy,
 }
 
 /// Token deltas over a sliding time window. Speculative decoders (MTP, draft
@@ -811,7 +829,8 @@ impl PerfTracker {
                 }
             }
             Phase::Prefill => self.prefill_tps_smooth / layout.ubatch.max(1) as f32,
-            Phase::Idle => 0.0,
+            // No phase, so no step rate to stream the weights at.
+            Phase::Idle | Phase::Busy => 0.0,
         };
         self.bw.steps_per_s = steps;
         let (ram_b, vram_b) = layout.per_step();
@@ -960,6 +979,8 @@ impl PerfTracker {
 
         self.phase = if !s.processing {
             Phase::Idle
+        } else if s.phase_unknown {
+            Phase::Busy
         } else if d_dec > 0 || (s.decoded > 0 && d_pre == 0) {
             Phase::Decode
         } else {
@@ -1028,6 +1049,7 @@ impl PerfTracker {
             cur.prompt_tokens = s.prompt_tokens;
             cur.cached_tokens = s.cache_tokens;
             cur.cached_unknown = s.cache_unknown;
+            cur.counted_at_end |= s.phase_unknown;
             cur.decoded = cur.decoded.max(s.decoded);
             if d_pre > 0 {
                 cur.prefill_tokens += d_pre;
@@ -1221,6 +1243,92 @@ mod tests {
         // Its first token came before the dashboard was watching.
         assert_eq!(r.ttft(), None);
         assert_eq!(r.decoded, 8060);
+    }
+
+    #[test]
+    fn a_server_without_a_phase_is_busy_until_its_request_ends() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut p = PerfTracker::new();
+        let idle = LiveStats {
+            phase_unknown: true,
+            id_task: 3,
+            ..Default::default()
+        };
+        p.observe(&idle, at(0));
+        // TGI: admitted, its prompt counted at once, nothing generated yet.
+        // Not a prefill, and the prompt's arrival is no rate.
+        let running = LiveStats {
+            processing: true,
+            phase_unknown: true,
+            id_task: 4,
+            prompt_tokens: 900,
+            prompt_processed: 900,
+            prefill_tps: Some(0.0),
+            ..Default::default()
+        };
+        p.observe(&running, at(1));
+        p.observe(&running, at(2));
+        assert_eq!(p.phase, Phase::Busy);
+        assert_eq!(p.decode_tps, 0.0);
+        // The request ends: its tokens arrive with the server's decode span.
+        let done = LiveStats {
+            processing: false,
+            phase_unknown: true,
+            id_task: 4,
+            prompt_tokens: 900,
+            prompt_processed: 900,
+            decoded: 201,
+            decoded_present: true,
+            itl_sum: 5.0,
+            ..Default::default()
+        };
+        p.observe(&done, at(6));
+        assert_eq!(p.phase, Phase::Idle);
+        assert!((p.decode_tps - 40.0).abs() < 0.01, "{}", p.decode_tps);
+        let r = p.history.back().expect("the finished request");
+        assert!((r.avg_decode_tps() - 40.0).abs() < 0.01);
+        // Neither its first token nor its prefill was seen or timed.
+        assert_eq!(r.ttft(), None);
+        assert!(r.prefill_unknown());
+    }
+
+    #[test]
+    fn a_request_counted_at_its_end_keeps_the_servers_own_ttft() {
+        // TensorRT-LLM: the same shape, with a TTFT histogram.
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut p = PerfTracker::new();
+        p.observe(
+            &LiveStats {
+                phase_unknown: true,
+                ..Default::default()
+            },
+            at(0),
+        );
+        let running = LiveStats {
+            processing: true,
+            phase_unknown: true,
+            id_task: 1,
+            ..Default::default()
+        };
+        p.observe(&running, at(1));
+        let done = LiveStats {
+            phase_unknown: true,
+            id_task: 1,
+            prompt_tokens: 1000,
+            prompt_processed: 1000,
+            decoded: 101,
+            decoded_present: true,
+            ttft_secs: 0.5,
+            itl_sum: 2.0,
+            ..Default::default()
+        };
+        p.observe(&done, at(4));
+        let r = p.history.back().unwrap();
+        assert_eq!(r.ttft(), Some(Duration::from_millis(500)));
+        assert!(!r.prefill_unknown());
+        assert!((r.avg_prefill_tps() - 2000.0).abs() < 0.01);
     }
 
     #[test]

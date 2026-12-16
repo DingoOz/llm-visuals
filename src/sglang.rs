@@ -400,6 +400,7 @@ impl SglangAdapter {
             tiers: None,
             engine_label: None,
             engine_threads: None,
+            phase_unknown: false,
         };
 
         // (generated_total, steps_total) so the caller can apply

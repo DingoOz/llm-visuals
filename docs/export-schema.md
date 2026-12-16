@@ -191,7 +191,7 @@ Top level:
 |-------|------|---------|
 | `pid`, `name`, `engine` | integer, string, string | Server process, model name, engine. |
 | `quant` | string or null | Quantisation label. |
-| `phase` | string | `"idle"`, `"prefill"` or `"decode"`. |
+| `phase` | string | `"idle"`, `"prefill"`, `"decode"`, or `"busy"` for an engine that counts a request's tokens only when it ends (KoboldCpp, TGI, TensorRT-LLM). |
 | `decode_tps`, `prefill_tps` | number or null | Current rates; the values `--log-db` writes. |
 | `peak_decode_tps`, `peak_prefill_tps` | number or null | Peak rates of the session. |
 | `ctx_used` | integer | Context tokens in use. |
@@ -211,6 +211,8 @@ while the prompt is read. Some engines (for example Maya, where
 `last_request.avg_prefill_tps`.
 
 `ttft_s` is `null` until the first token is seen, or when it cannot be known.
+`last_request.avg_prefill_tps` is `null` when the engine counted the prompt
+without timing it (TGI); the `requests` table of `--log-db` holds 0 there.
 
 `gpus[]`: `index`, `name`, `util_pct`, `mem_used_mb`, `mem_total_mb`,
 `power_w`, `power_max_w` (`null` if unknown), `temp_c`, `mem_temp_c`,

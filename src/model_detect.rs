@@ -118,10 +118,13 @@ impl DetectedModel {
     }
 
     /// The engine as the panels name it: a llama-server that Ollama started
-    /// is Ollama to whoever runs it, though it is polled as llama.cpp.
+    /// is Ollama to whoever runs it, though it is polled as llama.cpp, and a
+    /// llamafile is a llamafile.
     pub fn engine_label(&self) -> &str {
         if self.engine == "llama.cpp" && crate::ollama::is_runner(self) {
             "ollama"
+        } else if self.engine == "llama.cpp" && crate::engines::is_llamafile(&self.cmdline) {
+            "llamafile"
         } else {
             &self.engine
         }
@@ -453,6 +456,89 @@ fn is_vllm_phantom(process_name: &str, cmdline: &str) -> bool {
     !(argv0_is_vllm || cmdline.contains("vllm.entrypoints"))
 }
 
+/// A process that inherits a server's command line but serves nothing:
+/// Sonar's named workers (`SONAR::EngineCore`), as vLLM's are, and a `docker`
+/// client that names the engine.
+fn is_helper_process(process_name: &str, cmdline: &str) -> bool {
+    crate::engines::sonar_engine(cmdline).is_some()
+        && (crate::engines::is_vllm_family_worker(process_name)
+            || process_name.starts_with("docker"))
+}
+
+/// The host port of a containerised Python server, for the engines whose
+/// images publish an internal port (vLLM and SGLang are resolved above).
+/// TGI's image sets `PORT` rather than passing `--port`.
+fn container_port(pid: u32, parsed: &ParsedCmd, cmdline: &str) -> Option<u16> {
+    let Some(default) = crate::engines::default_port(&parsed.engine) else {
+        return parsed.port;
+    };
+    if parsed.engine == "koboldcpp" || parsed.engine == "mlx_lm" {
+        return parsed.port;
+    }
+    let named = cmdline
+        .split_whitespace()
+        .any(|t| matches!(t.split('=').next(), Some("--port" | "--server-port" | "-p")));
+    let mut port = parsed.port;
+    if parsed.engine == "tgi" && !named {
+        if let Some(p) = crate::vision::read_environ(pid)
+            .get("PORT")
+            .and_then(|p| p.parse().ok())
+        {
+            port = Some(p);
+        }
+    }
+    resolve_container_host_port(pid, port, port.unwrap_or(default))
+}
+
+/// What only the running process can tell about a KoboldCpp launch: a
+/// `.kcpps` named relative to its directory, and the key it reads from
+/// `KCPP_PASSWORD` when `--password` is not given.
+fn apply_kobold_process(m: &mut DetectedModel) {
+    let launch = kobold_launch(m);
+    if m.path.is_none() {
+        if let Some(model) = &launch.model {
+            m.name = model
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            m.path = Some(model.clone());
+        }
+    }
+    let named_port = m
+        .cmdline
+        .split_whitespace()
+        .any(|t| t == "--port" || t.starts_with("--port="));
+    if !named_port {
+        if let Some(port) = launch.port {
+            m.port = Some(port);
+        }
+    }
+    if m.ctx_max.is_none() {
+        m.ctx_max = launch.ctx;
+    }
+    if m.tensor_split.is_empty() {
+        m.tensor_split = launch.tensor_split.clone();
+    }
+    if m.api_key.is_none() {
+        m.api_key = launch.password.clone().or_else(|| {
+            crate::vision::read_environ(m.pid)
+                .get("KCPP_PASSWORD")
+                .filter(|k| !k.is_empty())
+                .cloned()
+        });
+    }
+    if launch.draft_depth.is_some() {
+        m.spec_type = Some("draft".into());
+    }
+}
+
+/// A detected KoboldCpp server's launch, its `.kcpps` read from the
+/// server's own directory.
+pub fn kobold_launch(m: &DetectedModel) -> crate::koboldcpp::Launch {
+    let cwd = (m.pid != 0).then(|| process_cwd(m.pid)).flatten();
+    crate::koboldcpp::launch(&m.cmdline, cwd.as_deref())
+}
+
 /// SGLang forks `sglang::scheduler` (holds the GPU memory) and
 /// `sglang::detokenizer`. Only the launcher process serves HTTP, so
 /// workers are folded into their parent rather than listed as models.
@@ -701,7 +787,8 @@ pub fn detect_models() -> Vec<DetectedModel> {
     for app in gpu_procs {
         let cmdline = read_cmdline(app.pid).unwrap_or_else(|| app.process_name.clone());
         let helper = crate::strata::is_helper(&app.process_name, &cmdline);
-        let fold_engine = fold_away_strata_engine(app.pid, &app.process_name, &cmdline);
+        let fold_engine = fold_away_strata_engine(app.pid, &app.process_name, &cmdline)
+            || crate::engines::tgi_role(&cmdline) == Some(crate::engines::TgiRole::Shard);
         if is_sglang_worker(&app.process_name) || fold_engine || helper {
             if let Some(ppid) = parent_pid(app.pid) {
                 let e = worker_gpu.entry(ppid).or_insert((0, Vec::new()));
@@ -734,12 +821,16 @@ pub fn detect_models() -> Vec<DetectedModel> {
         if parsed.engine == "vllm" && is_vllm_phantom(&app.process_name, &cmdline) {
             continue;
         }
+        if is_helper_process(&app.process_name, &cmdline) {
+            continue;
+        }
         if parsed.engine == "vllm" {
             parsed.port = resolve_vllm_host_port(app.pid, parsed.port);
         }
         if parsed.engine == "sglang" {
             parsed.port = resolve_container_host_port(app.pid, parsed.port, 30000);
         }
+        parsed.port = container_port(app.pid, &parsed, &cmdline);
         let entry = by_pid.entry(app.pid).or_insert_with(|| DetectedModel {
             name: parsed.name.clone(),
             path: parsed.path.clone(),
@@ -784,6 +875,14 @@ pub fn detect_models() -> Vec<DetectedModel> {
         if is_sglang_worker(&name) {
             continue;
         }
+        // TGI's shards hold the weights for the launcher; its router serves
+        // the launcher's port. Neither is a second model.
+        if is_helper_process(&name, &cmdline)
+            || crate::engines::tgi_role(&cmdline)
+                .is_some_and(|r| r != crate::engines::TgiRole::Launcher)
+        {
+            continue;
+        }
         if crate::strata::is_helper(&name, &cmdline) {
             // Not on the driver's list of GPU processes: on the CPU, unless
             // there was no list to be on.
@@ -811,6 +910,7 @@ pub fn detect_models() -> Vec<DetectedModel> {
         if parsed.engine == "sglang" {
             parsed.port = resolve_container_host_port(pid, parsed.port, 30000);
         }
+        parsed.port = container_port(pid, &parsed, &cmdline);
         by_pid.insert(
             pid,
             DetectedModel {
@@ -920,6 +1020,9 @@ pub fn detect_models() -> Vec<DetectedModel> {
         if m.path.is_none() && m.engine == "rapid_mlx" {
             m.path = rapid_mlx_weights(m.pid, &m.name);
         }
+        if m.engine == "koboldcpp" {
+            apply_kobold_process(m);
+        }
         if let Some(path) = m.path.clone() {
             // A containerized server reports the model path as seen from
             // its own mount namespace (e.g. /model); re-anchor it through
@@ -992,7 +1095,8 @@ pub fn detect_models() -> Vec<DetectedModel> {
         let engine_rank = match m.engine.as_str() {
             "llama.cpp" | "vllm" | "sglang" | "strata" | "maya" | "basalt" | "ninfer"
             | "tensorfold" | "rapid_mlx" | "rustingstrata" | "splash" | "exllamav2"
-            | "tabbyapi" => 2,
+            | "tabbyapi" | "koboldcpp" | "sonar" | "aphrodite" | "lmdeploy" | "trtllm"
+            | "mistralrs" | "tgi" | "mlx_lm" => 2,
             "ollama" => 0,
             _ => 1,
         };
@@ -1143,6 +1247,8 @@ fn looks_like_llm(process_name: &str, cmdline: &str) -> bool {
         // TabbyAPI: `python main.py --config ...` from its checkout or venv.
         || (is_tabby_main(cmdline) && (c.contains("tabby") || c.contains("exllama")))
         || crate::rapid_mlx::is_server(cmdline)
+        || crate::koboldcpp::is_server(process_name, cmdline)
+        || crate::engines::engine_name(cmdline).is_some()
         || names_a_model(cmdline)
 }
 
@@ -1228,6 +1334,10 @@ fn engine_from(process_name: &str, cmdline: &str) -> String {
         engine.into()
     } else if crate::tensorfold::is_server(cmdline) {
         "tensorfold".into()
+    } else if crate::koboldcpp::is_server(process_name, cmdline) {
+        "koboldcpp".into()
+    } else if let Some(engine) = crate::engines::engine_name(cmdline) {
+        engine.into()
     } else if blob.contains("ninfer-serve") {
         "ninfer".into()
     } else if blob.contains("llama-server") || blob.contains("llama.cpp") {
@@ -1307,7 +1417,27 @@ fn parse_cmdline(process_name: &str, cmdline: &str) -> ParsedCmd {
                     }
                 }
             }
+            // TGI and mistral.rs name their weights (a repo id or a folder)
+            // with `--model-id`; elsewhere it is only the served name.
+            "--model-id" if matches!(parsed.engine.as_str(), "tgi" | "mistralrs") => {
+                if let Some(v) = next() {
+                    parsed.name = crate::engines::model_display_name(&v);
+                    parsed.path = Some(PathBuf::from(v));
+                    if inline.is_none() {
+                        i += 1;
+                    }
+                }
+            }
             "--alias" | "--model-id" => {
+                if let Some(v) = next() {
+                    parsed.name = v;
+                    if inline.is_none() {
+                        i += 1;
+                    }
+                }
+            }
+            // LMDeploy's served name.
+            "--model-name" if parsed.engine == "lmdeploy" => {
                 if let Some(v) = next() {
                     parsed.name = v;
                     if inline.is_none() {
@@ -1318,6 +1448,43 @@ fn parse_cmdline(process_name: &str, cmdline: &str) -> ParsedCmd {
             "--port" => {
                 if let Some(v) = next() {
                     parsed.port = v.parse().ok();
+                    if inline.is_none() {
+                        i += 1;
+                    }
+                }
+            }
+            // LMDeploy binds with `--server-name` / `--server-port`;
+            // mistral.rs takes `-p` for its port.
+            "--server-port" | "-p"
+                if (key == "--server-port" && parsed.engine == "lmdeploy")
+                    || (key == "-p" && parsed.engine == "mistralrs") =>
+            {
+                if let Some(v) = next() {
+                    parsed.port = v.parse().ok();
+                    if inline.is_none() {
+                        i += 1;
+                    }
+                }
+            }
+            "--server-name" if parsed.engine == "lmdeploy" => {
+                if let Some(v) = next() {
+                    parsed.host = connect_host(&v);
+                    if inline.is_none() {
+                        i += 1;
+                    }
+                }
+            }
+            // Context flags: LMDeploy's session, TGI's total tokens per
+            // request, TensorRT-LLM's and mistral.rs's sequence length.
+            "--session-len" | "--session_len" | "--max-total-tokens" | "--max_seq_len"
+            | "--max-seq-len"
+                if matches!(
+                    parsed.engine.as_str(),
+                    "lmdeploy" | "tgi" | "trtllm" | "mistralrs"
+                ) =>
+            {
+                if let Some(v) = next() {
+                    parsed.ctx_max = v.parse().ok();
                     if inline.is_none() {
                         i += 1;
                     }
@@ -1423,7 +1590,7 @@ fn parse_cmdline(process_name: &str, cmdline: &str) -> ParsedCmd {
             }
             // vLLM takes the weights path positionally after `serve` /
             // `api-server`; there is no --model key to capture it.
-            "serve" | "api-server" if parsed.engine == "vllm" => {
+            "serve" | "api-server" | "run" if is_vllm_like(&parsed.engine) => {
                 seen_serve = true;
                 if let Some(v) = next().filter(|_| parsed.path.is_none()) {
                     if !v.starts_with('-') {
@@ -1485,7 +1652,7 @@ fn parse_cmdline(process_name: &str, cmdline: &str) -> ParsedCmd {
             // the direct `serve <path>` form. Require a path-shaped token
             // (a '/' or a weights extension) so bare values of unhandled
             // flags ("--dtype float16") are not mistaken for the model.
-            _ if parsed.engine == "vllm"
+            _ if is_vllm_like(&parsed.engine)
                 && seen_serve
                 && !key.starts_with('-')
                 && parsed.path.is_none()
@@ -1507,6 +1674,21 @@ fn parse_cmdline(process_name: &str, cmdline: &str) -> ParsedCmd {
         i += 1;
     }
 
+    // The weights named positionally after the subcommand.
+    let positional = match parsed.engine.as_str() {
+        "lmdeploy" => crate::engines::positional_model(cmdline, &["api_server"]),
+        "trtllm" => crate::engines::positional_model(cmdline, &["serve", "trtllm-serve"]),
+        _ => None,
+    };
+    if let Some(model) = positional.filter(|_| parsed.path.is_none()) {
+        if parsed.name.is_empty() {
+            parsed.name = crate::engines::model_display_name(&model);
+        }
+        parsed.path = Some(PathBuf::from(model));
+    }
+    if parsed.engine == "koboldcpp" {
+        apply_kobold_launch(&mut parsed, &crate::koboldcpp::launch(cmdline, None));
+    }
     if parsed.engine == "rapid_mlx" {
         if let Some(name) = crate::rapid_mlx::serve_model_name(cmdline) {
             parsed.name = name.clone();
@@ -1565,6 +1747,9 @@ fn parse_cmdline(process_name: &str, cmdline: &str) -> ParsedCmd {
     if parsed.port.is_none() && parsed.engine == "ollama" {
         parsed.port = Some(11434);
     }
+    if parsed.port.is_none() {
+        parsed.port = crate::engines::default_port(&parsed.engine);
+    }
     if parsed.port.is_none() && parsed.engine == "sglang" {
         parsed.port = Some(30000);
     }
@@ -1603,6 +1788,39 @@ fn parse_cmdline(process_name: &str, cmdline: &str) -> ParsedCmd {
         parsed.host = "127.0.0.1".into();
     }
     parsed
+}
+
+/// vLLM and its fork share a command line: `serve MODEL`, `--max-model-len`.
+fn is_vllm_like(engine: &str) -> bool {
+    matches!(engine, "vllm" | "sonar" | "aphrodite")
+}
+
+/// KoboldCpp's own reading of its arguments (positional model and port, a
+/// space-separated `--tensor_split`, the `.kcpps` settings) over the generic
+/// flag pass, which reads only the llama.cpp-shaped part.
+fn apply_kobold_launch(parsed: &mut ParsedCmd, l: &crate::koboldcpp::Launch) {
+    if let Some(model) = &l.model {
+        parsed.name = model
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        parsed.path = Some(model.clone());
+    }
+    if l.port.is_some() {
+        parsed.port = l.port;
+    }
+    if let Some(host) = &l.host {
+        parsed.host = connect_host(host);
+    }
+    if l.ctx.is_some() {
+        parsed.ctx_max = l.ctx;
+    }
+    if !l.tensor_split.is_empty() {
+        parsed.tensor_split = l.tensor_split.clone();
+    }
+    if l.draft_depth.is_some() {
+        parsed.spec_type = Some("draft".into());
+    }
 }
 
 /// Address to dial for a `--host` value. Wildcard binds accept local
@@ -2318,6 +2536,35 @@ pub fn resolve_model_path(pid: u32, path: &Path, model_name: &str) -> PathBuf {
     path.to_path_buf()
 }
 
+/// The engine an OpenAI model list's `owned_by` names. Servers fill it in
+/// differently: most with their own name, llama.cpp with `llamacpp`, Ollama
+/// with the model's namespace (`library`), TGI with the model id, LM Studio
+/// with `organization_owner` and mistral.rs with `local`. Only names that
+/// identify an engine are taken; the scrapes that follow decide the rest.
+fn engine_from_owned_by(owned_by: &str) -> Option<&'static str> {
+    Some(match owned_by.to_ascii_lowercase().as_str() {
+        "vllm" => "vllm",
+        "sglang" => "sglang",
+        "llamacpp" | "llama.cpp" => "llama.cpp",
+        "library" | "ollama" => "ollama",
+        "strata" => "strata",
+        "maya" => "maya",
+        "basalt" => "basalt",
+        "splash" => "splash",
+        "tensorfold" => "tensorfold",
+        "ninfer" => "ninfer",
+        "rapid_mlx" | "rapid-mlx" => "rapid_mlx",
+        "rustingstrata" => "rustingstrata",
+        "tabbyapi" => "tabbyapi",
+        "koboldcpp" => "koboldcpp",
+        "lmdeploy" => "lmdeploy",
+        "sonar" => "sonar",
+        "aphrodite" | "pygmalionai" => "aphrodite",
+        "tensorrt_llm" => "trtllm",
+        _ => return None,
+    })
+}
+
 /// Probe an HTTP inference server endpoint (OpenAI /v1, vLLM /metrics, llama.cpp /props, etc.).
 pub async fn probe_endpoint(
     host: &str,
@@ -2355,12 +2602,22 @@ pub async fn probe_endpoint(
             }
             ctx_max = max_len;
             if !owned_by.is_empty() {
-                engine = if owned_by == "library" || port == 11434 {
+                engine = if port == 11434 {
                     "ollama".to_string()
                 } else {
-                    owned_by
+                    engine_from_owned_by(&owned_by)
+                        .unwrap_or("openai")
+                        .to_string()
                 };
             }
+        }
+    }
+    if engine == "koboldcpp" {
+        // Its list says `koboldcpp/NAME` with `root: "koboldcpp"`, no path.
+        model_path = None;
+        model_name = model_name.map(|n| crate::koboldcpp::display_name(&n));
+        if let Some(ctx) = crate::koboldcpp::poll_context(host, port, auth).await {
+            ctx_max = Some(ctx);
         }
     }
 
@@ -2477,10 +2734,14 @@ pub async fn probe_endpoint(
             }
         } else if body.contains("tabbyapi:tokens_predicted_total") {
             engine = "tabbyapi".to_string();
-        } else if body.contains("vllm:") {
-            saw_vllm_metrics = true;
-            engine = "vllm".to_string();
-            if let Some(c) = crate::vllm::parse_vllm_metrics(&body) {
+        } else if let Some(dialect) = crate::vllm::dialect_in(&body) {
+            // vLLM, or a server that speaks its metrics in its own dialect.
+            // Aphrodite builds still named so keep that name.
+            saw_vllm_metrics = dialect.engines[0] == "vllm";
+            if !dialect.engines.contains(&engine.as_str()) {
+                engine = dialect.engines[0].to_string();
+            }
+            if let Some(c) = crate::vllm::parse_metrics(&body, dialect) {
                 if model_name.is_none() {
                     model_name = c.model_name;
                 }
@@ -2491,6 +2752,32 @@ pub async fn probe_endpoint(
             engine = "rapid_mlx".to_string();
         } else if body.contains("sglang:") {
             engine = "sglang".to_string();
+        }
+    }
+
+    // TGI names its model list after the model and records its histograms
+    // only once a request has run; `/info` names the router either way and
+    // carries the context limit.
+    if matches!(engine.as_str(), "openai" | "vllm" | "tgi") && !saw_vllm_metrics {
+        if let Ok(body) = http_get(host, port, "/info", auth).await {
+            if let Some(info) = crate::engines::parse_tgi_info(&body) {
+                engine = "tgi".to_string();
+                model_name = model_name.or(info.model_id.clone());
+                if model_path.is_none() {
+                    model_path = info.model_id.map(PathBuf::from);
+                }
+                if info.max_total_tokens > 0 {
+                    ctx_max = Some(info.max_total_tokens);
+                }
+            }
+        }
+    }
+    if engine == "openai" && crate::koboldcpp::is_koboldcpp(host, port, auth).await {
+        engine = "koboldcpp".to_string();
+        model_path = None;
+        model_name = model_name.map(|n| crate::koboldcpp::display_name(&n));
+        if let Some(ctx) = crate::koboldcpp::poll_context(host, port, auth).await {
+            ctx_max = Some(ctx);
         }
     }
 
@@ -2617,6 +2904,8 @@ pub async fn probe_endpoint(
         // repo alone, and both should read alike.
         name: if engine == "splash" {
             crate::splash::display_name(&final_name)
+        } else if engine == "koboldcpp" {
+            crate::koboldcpp::display_name(&final_name)
         } else {
             final_name.clone()
         },
@@ -2643,7 +2932,11 @@ pub async fn probe_endpoint(
 
 /// Probe candidate local ports for running inference servers.
 pub async fn probe_local_endpoints(auth: &crate::observe::HttpAuth) -> Vec<DetectedModel> {
-    const CANDIDATES: &[u16] = &[7000, 8000, 8080, 11434, 30000, 5000, 8001, 8081, 7001, 8095];
+    const CANDIDATES: &[u16] = &[
+        7000, 8000, 8080, 11434, 30000, 5000, 8001, 8081, 7001, 8095,
+        // KoboldCpp, Sonar (Aphrodite) and LMDeploy's own defaults.
+        5001, 2242, 23333,
+    ];
     // A server bound to a LAN address never accepts a loopback connection.
     // The process scan reads `--host` when it can see the command line;
     // this probe covers the case where it cannot (another user, a container
@@ -2708,6 +3001,122 @@ fn extra_probe_ips(ips: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn koboldcpp_launch_is_detected() {
+        let cmd = "./koboldcpp-linux-x64 --model /m/Qwen3-8B-Q4_K_M.gguf --contextsize 16384 \
+                   --tensor_split 3 1 --usecuda 0 1";
+        assert!(super::looks_like_llm("koboldcpp-linu", cmd));
+        let p = super::parse_cmdline("koboldcpp-linu", cmd);
+        assert_eq!(p.engine, "koboldcpp");
+        assert_eq!(p.name, "Qwen3-8B-Q4_K_M");
+        assert_eq!(p.port, Some(5001));
+        assert_eq!(p.ctx_max, Some(16384));
+        assert_eq!(p.tensor_split, vec![3.0, 1.0]);
+        let pos = super::parse_cmdline("python3", "python3 koboldcpp.py /m/l.gguf 5005");
+        assert_eq!(pos.engine, "koboldcpp");
+        assert_eq!(pos.port, Some(5005));
+        assert_eq!(pos.path, Some(std::path::PathBuf::from("/m/l.gguf")));
+    }
+
+    #[test]
+    fn vllm_shaped_servers_are_detected() {
+        let sonar = super::parse_cmdline(
+            "sonar",
+            "/venv/bin/sonar serve /models/Qwen3-8B --max-model-len 32768 --port 2300",
+        );
+        assert_eq!(sonar.engine, "sonar");
+        assert_eq!(sonar.port, Some(2300));
+        assert_eq!(sonar.ctx_max, Some(32768));
+        assert_eq!(
+            sonar.path,
+            Some(std::path::PathBuf::from("/models/Qwen3-8B"))
+        );
+        assert_eq!(
+            super::parse_cmdline("aphrodite", "aphrodite run m").port,
+            Some(2242)
+        );
+
+        let lmd = super::parse_cmdline(
+            "lmdeploy",
+            "/venv/bin/lmdeploy serve api_server /models/internlm3-8b --server-name 10.0.0.2 \
+             --server-port 9000 --session-len 8192 --model-name internlm",
+        );
+        assert_eq!(lmd.engine, "lmdeploy");
+        assert_eq!((lmd.host.as_str(), lmd.port), ("10.0.0.2", Some(9000)));
+        assert_eq!(lmd.ctx_max, Some(8192));
+        assert_eq!(lmd.name, "internlm");
+        assert_eq!(
+            lmd.path,
+            Some(std::path::PathBuf::from("/models/internlm3-8b"))
+        );
+        assert_eq!(
+            super::parse_cmdline("lmdeploy", "lmdeploy serve api_server /m").port,
+            Some(23333)
+        );
+
+        let trt = super::parse_cmdline(
+            "trtllm-serve",
+            "/usr/local/bin/trtllm-serve nvidia/Llama-3.1-8B-FP8 --max_seq_len 4096",
+        );
+        assert_eq!(trt.engine, "trtllm");
+        assert_eq!(trt.name, "Llama-3.1-8B-FP8");
+        assert_eq!((trt.port, trt.ctx_max), (Some(8000), Some(4096)));
+
+        let mrs = super::parse_cmdline("mistralrs", "mistralrs serve -m Qwen/Qwen3-4B -p 1300");
+        assert_eq!(mrs.engine, "mistralrs");
+        assert_eq!((mrs.name.as_str(), mrs.port), ("Qwen3-4B", Some(1300)));
+
+        let tgi = super::parse_cmdline(
+            "text-generation",
+            "text-generation-launcher --model-id meta-llama/Llama-3.1-8B-Instruct --max-total-tokens 8192",
+        );
+        assert_eq!(tgi.engine, "tgi");
+        assert_eq!(tgi.name, "Llama-3.1-8B-Instruct");
+        assert_eq!((tgi.port, tgi.ctx_max), (Some(3000), Some(8192)));
+    }
+
+    #[test]
+    fn llamafile_and_mlx_lm_are_detected() {
+        let lf = super::parse_cmdline(
+            "Qwen3-8B.llama",
+            "./Qwen3-8B.llamafile --server --port 8090",
+        );
+        assert!(super::looks_like_llm(
+            "Qwen3-8B.llama",
+            "./Qwen3-8B.llamafile --server"
+        ));
+        assert_eq!(lf.engine, "llama.cpp");
+        assert_eq!(lf.port, Some(8090));
+        assert_eq!(
+            super::parse_cmdline("llamafile", "llamafile -m /m/x.gguf").port,
+            Some(8080)
+        );
+        // A chat-only run serves nothing and is not a model.
+        assert!(!super::looks_like_llm("llamafile", "llamafile --chat"));
+
+        let mlx = super::parse_cmdline(
+            "python3.12",
+            "python3.12 -m mlx_lm.server --model mlx-community/Qwen3-4B-4bit --port 8085",
+        );
+        assert_eq!(mlx.engine, "mlx_lm");
+        assert_eq!(mlx.port, Some(8085));
+        assert_eq!(mlx.name, "Qwen3-4B-4bit");
+    }
+
+    #[test]
+    fn owned_by_names_only_engines() {
+        use super::engine_from_owned_by as owner;
+        assert_eq!(owner("llamacpp"), Some("llama.cpp"));
+        assert_eq!(owner("koboldcpp"), Some("koboldcpp"));
+        assert_eq!(owner("tensorrt_llm"), Some("trtllm"));
+        assert_eq!(owner("pygmalionai"), Some("aphrodite"));
+        assert_eq!(owner("tabbyAPI"), Some("tabbyapi"));
+        // TGI's model id, LM Studio's and mistral.rs's placeholders.
+        assert_eq!(owner("meta-llama/Llama-3.1-8B-Instruct"), None);
+        assert_eq!(owner("organization_owner"), None);
+        assert_eq!(owner("local"), None);
+    }
+
     #[test]
     fn tabby_launch_is_detected() {
         let dir = std::env::temp_dir().join(format!("llmv-tabby-{}", std::process::id()));

@@ -3,7 +3,8 @@
 **A live terminal dashboard for the LLM running on your machine.**
 
 It finds the inference servers you already have up (llama.cpp `llama-server`,
-ollama, vLLM, SGLang, Strata, RustingStrata, Maya, Basalt, NInfer, TensorFold, TabbyAPI, Splash, …), reads their counters and NVIDIA, AMD or Intel
+ollama, vLLM, SGLang, KoboldCpp, LMDeploy, Sonar (Aphrodite), TensorRT-LLM, mistral.rs, TGI, llamafile, MLX-LM,
+Strata, RustingStrata, Maya, Basalt, NInfer, TensorFold, TabbyAPI, Splash, …), reads their counters and NVIDIA, AMD or Intel
 GPU telemetry, and turns them into a truecolor picture of what the model is doing
 right now: tokens per second, time to first token, GPU load and memory, context fill, speculative-decoding
 acceptance, which layers are busy on which GPU, and, with a small server patch,
@@ -311,6 +312,13 @@ much faster. A genuine change of level
 — faster model, deeper speculation — is held for a few polls at most: six
 rejected in a row (≈3 s at the default poll rate) re-anchor the reference,
 and the new speed is shown as fact.
+
+Some servers count a request's tokens only when it ends (KoboldCpp, TGI,
+TensorRT-LLM). While one of their requests runs the phase badge reads `BUSY`
+instead of guessing at prefill or decode, and the request's rates arrive with
+its row when it finishes, from the server's own timings. A timing such a
+server does not report (TGI's time to first token and prefill rate) reads `—`
+rather than one made up from when the polls happened to look.
 
 Under the session totals, an energy row adds up what the GPUs have drawn
 since the dashboard started — `GPU energy 2.23 Wh` — and, for the focused
@@ -1315,6 +1323,118 @@ found there: `OLLAMA_MODELS`, `~/.ollama/models`, or the Linux service's
 Ollama does not start llama-server with `--metrics`, so speculative
 acceptance is not available for its models.
 
+### KoboldCpp
+
+[KoboldCpp](https://github.com/LostRuins/koboldcpp) is detected from
+`koboldcpp.py` under Python or a packaged `koboldcpp*` binary, on port 5001
+when no port is given. The model and port are `--model` / `--port` or their
+positional forms (`koboldcpp model.gguf 5002`); `--contextsize`, `--host` and
+the space-separated `--tensor_split 7 3` are read too, and a `.kcpps` settings
+file (`--config X.kcpps`, or in the model's place) supplies whatever the
+command line leaves out. With `--endpoint` it is recognised by
+`owned_by: "koboldcpp"` in `/v1/models` or by `/api/extra/version`.
+
+KoboldCpp answers llama.cpp's `/slots` with 501 and counts nothing while a
+request runs. Its open `GET /api/extra/perf` says whether one is running
+(`idle`) and how many wait (`queue`); when a request ends, `last_input_count`
+and `last_token_count` are its prompt and output, and `last_process` /
+`last_eval` (milliseconds per token) times those are the server's own prefill
+and decode times, which give that request's prefill rate, decode rate and
+TTFT. While it runs the badge reads `BUSY`. KoboldCpp reuses a matching
+prompt prefix without saying how much of it, so cache hit is `—`. With
+`--draftmodel`, each finished request's `last_draft_success` and
+`last_draft_failed` are added up for the speculative panel (titled `draft`,
+depth `--draftamount`, 4 by default); when several requests end between two
+polls only the last one's drafts are known. The context is
+`/api/extra/true_max_context_length`. `--password` (or `KCPP_PASSWORD`) is
+sent as the key.
+
+### LMDeploy
+
+[LMDeploy](https://github.com/InternLM/lmdeploy) is detected from
+`lmdeploy serve api_server MODEL`, on port 23333 when `--server-port` is
+absent; `--server-name` is its host, `--session-len` its context and
+`--model-name` its served name. Its Prometheus `GET /metrics` is on by default
+(`--disable-metrics` turns it off) and uses vLLM's names under `lmdeploy:`, so
+it feeds the vLLM adapter: the token counters move every iteration,
+`gpu_cache_usage_perc` is the KV gauge, `iter_token_latency` the inter-token
+latency, `cached_tokens_total` the cache hit, and the `spec_decode_*` counters
+fill the speculative panel. With `--endpoint` it is recognised by
+`owned_by: "lmdeploy"` or its `lmdeploy:` samples.
+
+### Sonar (Aphrodite)
+
+[Aphrodite](https://github.com/aphrodite-engine/aphrodite-engine), now named
+Sonar, is detected from `sonar serve MODEL` (or `aphrodite run MODEL`, or its
+OpenAI server module), on port 2242 when `--port` is absent. It takes vLLM's
+flags, and its `SONAR::EngineCore` and worker processes are not listed, as
+vLLM's are not. Its `/metrics` is vLLM's metrics module under the `sonar:`
+prefix (`aphrodite:` on builds from before the rename), read exactly as
+vLLM's. With `--endpoint` it is recognised by `owned_by: "sonar"` (Aphrodite's
+`pygmalionai`) or its samples.
+
+### TensorRT-LLM
+
+`trtllm-serve MODEL` is detected, on port 8000 when `--port` is absent, with
+`--max_seq_len` as its context; its `disaggregated` router is not a model.
+The counters are its Prometheus `GET /prometheus/metrics` (`trtllm_*`; its
+`/metrics` is a JSON list of iteration stats). TensorRT-LLM records a
+request's tokens when it finishes, so while one runs the badge reads `BUSY`;
+at the end its `time_to_first_token_seconds` and
+`request_decode_time_seconds` give the request's TTFT and decode rate.
+It reports no cached-token count, so cache hit is `—`. With `--endpoint` it is
+recognised by `owned_by: "tensorrt_llm"`.
+
+### mistral.rs
+
+`mistralrs serve -m MODEL` (or the older `mistralrs-server`, unless started
+interactive) is detected, on port 1234 when `-p` / `--port` is absent. Its
+`GET /metrics` gives the per-step `mistralrs_prefill_tokens_processed_total`
+and `mistralrs_decode_tokens_processed_total`, `mistralrs_sequences_running`,
+`mistralrs_sequences_completed_total`, the KV gauge from
+`kv_cache_blocks_active` over `kv_cache_blocks_total`, and the MTP counters
+(`speculative_draft_tokens_proposed_total`, `…accepted_total`,
+`…accepted_per_pos_total`). TTFT and the inter-token latency come from its
+`time_to_first_token_seconds` and `inter_token_latency_seconds` histograms.
+The prefill counter is the
+compute done, so a reused prefix is not in it and cache hit is `—`. Its model
+list says `owned_by: "local"`; with `--endpoint` it is recognised by its
+`mistralrs_*` samples.
+
+### TGI
+
+Hugging Face [TGI](https://github.com/huggingface/text-generation-inference)
+(archived in 2026, still widely deployed) is detected from
+`text-generation-launcher`: `--model-id`, `--port` (else `PORT` from its
+environment, as the Docker image sets it, else 3000) and `--max-total-tokens`
+as the context. Its router and Python shards are folded into it. The live
+numbers come from the histograms in its Prometheus `GET /metrics`, which TGI
+records per request: the prompt length (`tgi_request_input_length`) when the
+request is validated, the generated tokens and inference time
+(`tgi_request_generated_tokens`, `tgi_request_inference_duration`) when it
+ends. So while a request runs the badge reads `BUSY` and there is no prefill
+rate, and the decode rate is the request's tokens over its inference time —
+TGI's own `time_per_token`, which includes the prefill. TGI measures no time
+to first token and no cache hit. With `--endpoint` it is recognised by
+`GET /info`, whose `router` names it and whose `max_total_tokens` is the
+context.
+
+### llamafile
+
+A [llamafile](https://github.com/mozilla-ai/llamafile) (`llamafile …` or a
+model-bundled `NAME.llamafile`) serves llama.cpp's own HTTP server, so it is
+polled exactly as llama-server is, on port 8080 when `--port` is absent, and
+labelled `llamafile`. `--chat` and `--cli` runs serve nothing and are not
+listed.
+
+### MLX-LM
+
+`mlx_lm.server` (`python -m mlx_lm.server --model …`) is detected, on port
+8080 when `--port` is absent. A repo id is found in the Hugging Face cache, so
+the header and the memory pipeline show the model's layers and weights. The
+server keeps no token counters, so the throughput panel says
+`throughput n/a` rather than drawing zeros.
+
 ---
 
 ## Command-line options
@@ -1586,7 +1706,9 @@ a binary search over row ids and only the session played is read.
 
 **"no inference server detected".** The server must be a local process; the
 detector looks for `llama-server`, `ollama`, `vllm`, `sglang`, `exllama`,
-`text-generation` and similar names, or a `--model` / `-m` flag whose argument
+`text-generation`, KoboldCpp, `lmdeploy serve api_server`, `sonar serve`,
+`trtllm-serve`, `mistralrs serve`, llamafiles, `mlx_lm.server` and similar
+names, or a `--model` / `-m` flag whose argument
 names a weights file, an existing directory or a HuggingFace id. (A bare
 `-m` after an interpreter is a module, not a model, so `python3 -m uvicorn`
 is not mistaken for a server.) Start it, then press `r`.
