@@ -2199,7 +2199,13 @@ impl Renderer {
         };
         let n_slots = (n_l + layers_per_slot - 1) / layers_per_slot;
         let title = if !is_moe {
-            " ◆ EXPERTS  dense model ".to_string()
+            if d.live.tiers.is_some() {
+                // The engine reports expert routing (Basalt's experts_map);
+                // only the per-layer grid metadata is missing.
+                " ◆ EXPERTS ".to_string()
+            } else {
+                " ◆ EXPERTS  dense model ".to_string()
+            }
         } else {
             let mut t = format!(" ◆ EXPERTS  {} of {} per token", f.n_experts_used, n_e);
             match d.experts {
@@ -2255,6 +2261,8 @@ impl Renderer {
             frame.render_widget(
                 Paragraph::new(if is_moe {
                     "waiting on model metadata"
+                } else if d.live.tiers.is_some() {
+                    "no per-layer expert map — the engine reports routing rates only"
                 } else {
                     "no expert routing — this model is dense (every token uses every FFN)"
                 })
