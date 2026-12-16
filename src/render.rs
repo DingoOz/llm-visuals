@@ -131,6 +131,9 @@ pub struct Renderer {
     pub gpu_overflow: std::cell::Cell<u16>,
 }
 
+const COMPACT_MIN_W: u16 = 44;
+const COMPACT_MIN_H: u16 = 14;
+
 impl Renderer {
     pub fn new(theme: ColorTheme, max_layers: usize, max_heads: usize, moe_experts: usize) -> Self {
         Self {
@@ -187,6 +190,14 @@ impl Renderer {
     }
 
     fn render_view(&self, frame: &mut Frame, area: Rect, d: &Dashboard) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        if area.width < COMPACT_MIN_W || area.height < COMPACT_MIN_H {
+            self.render_compact(frame, area, d);
+            return;
+        }
+
         // With more than one model the strip under the header carries all of
         // them at once; it is the first thing shed on a short terminal.
         let bar_rows = if d.models.len() > 1 {
@@ -224,6 +235,421 @@ impl Renderer {
         match d.alert_banner {
             Some(alert) => self.render_alert_banner(frame, rows[3], alert, d.alerts.len()),
             None => self.render_footer(frame, rows[3], d),
+        }
+    }
+
+    /// Core basic layout for very small terminals: drops borders and secondary
+    /// panels and packs phase, model, throughput, context, GPUs, and RAM into
+    /// whatever rows and columns are available.
+    fn render_compact(&self, frame: &mut Frame, area: Rect, d: &Dashboard) {
+        let w = area.width as usize;
+        let has_banner = d.alert_banner.is_some() && area.height >= 2;
+        let has_footer = !has_banner && area.height >= 5;
+        let bottom_h = u16::from(has_banner || has_footer);
+        let body_h = area.height.saturating_sub(bottom_h) as usize;
+        if body_h == 0 {
+            return;
+        }
+        let body_area = Rect::new(area.x, area.y, area.width, body_h as u16);
+
+        let dim = Style::default().fg(pal::c(pal::TEXT_DIM));
+        let txt = Style::default().fg(pal::c(pal::TEXT));
+        let mut lines: Vec<Line<'static>> = Vec::with_capacity(body_h);
+
+        // 1. Row 0: compact header (always present, even on a 1-row terminal).
+        let phase = d.perf.phase;
+        let (phase_rgb, phase_tag) = match phase {
+            Phase::Idle => (pal::TEXT_DIM, "IDLE"),
+            Phase::Prefill => (pal::MAGENTA, "PRF"),
+            Phase::Decode => (pal::CYAN, "DEC"),
+        };
+        let spin = if phase == Phase::Idle {
+            "●"
+        } else {
+            self.spinner()
+        };
+        let model_name = d
+            .detected
+            .map(|m| m.name.as_str())
+            .or(if d.demo { Some("demo") } else { None })
+            .unwrap_or("no server");
+        let hdr_bg = pal::c(pal::chrome().track);
+        let mut hdr_spans: Vec<Span<'static>> = Vec::new();
+        let phase_str = if w >= 16 {
+            format!("{spin} {phase_tag} ")
+        } else {
+            format!("{spin} ")
+        };
+        hdr_spans.push(Span::styled(
+            phase_str,
+            Style::default()
+                .fg(pal::c(phase_rgb))
+                .bg(hdr_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+        let mut tail_spans: Vec<Span<'static>> = Vec::new();
+        if !d.alerts.is_empty() && w >= 24 {
+            let tag = match d.alerts.len() {
+                1 => format!(" ⚠{}", d.alerts[0].tag),
+                n => format!(" ⚠{n}"),
+            };
+            tail_spans.push(Span::styled(
+                tag,
+                Style::default()
+                    .fg(pal::c(pal::RED))
+                    .bg(hdr_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        if d.models.len() > 1 && w >= 20 {
+            tail_spans.push(Span::styled(
+                format!(" {}/{}", d.focus + 1, d.models.len()),
+                Style::default().fg(pal::c(pal::VIOLET)).bg(hdr_bg),
+            ));
+        }
+        if let Some(r) = d.replay {
+            tail_spans.push(Span::styled(
+                if r.paused { " ⏸" } else { " ▶" },
+                Style::default().fg(pal::c(pal::AMBER)).bg(hdr_bg),
+            ));
+        }
+        let active_model = d.detected.is_some() || d.demo;
+        if body_h == 1 && active_model {
+            let spd = format!(" {} t/s", fmt_compact(d.perf.decode_tps_smooth));
+            let spd_rgb = if d.perf.decode_tps_smooth > 0.05 {
+                pal::CYAN
+            } else {
+                pal::TEXT_DIM
+            };
+            tail_spans.push(Span::styled(
+                spd,
+                Style::default()
+                    .fg(pal::c(spd_rgb))
+                    .bg(hdr_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        let used_hdr: usize = hdr_spans
+            .iter()
+            .chain(tail_spans.iter())
+            .map(|s| s.content.chars().count())
+            .sum();
+        let name_room = w.saturating_sub(used_hdr);
+        if name_room > 0 {
+            hdr_spans.push(Span::styled(
+                truncate(model_name, name_room),
+                Style::default()
+                    .fg(pal::c(pal::WHITE))
+                    .bg(hdr_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        hdr_spans.extend(tail_spans);
+        let fitted_hdr = fit_spans(&hdr_spans, w);
+        let hdr_len: usize = fitted_hdr.iter().map(|s| s.content.chars().count()).sum();
+        let mut final_hdr = fitted_hdr;
+        if hdr_len < w {
+            final_hdr.push(Span::styled(
+                " ".repeat(w - hdr_len),
+                Style::default().bg(hdr_bg),
+            ));
+        }
+        lines.push(Line::from(final_hdr));
+
+        let push_models = |lines: &mut Vec<Line<'static>>| {
+            for (i, m) in d.models.iter().enumerate() {
+                let mark = if i == d.focus { "▸" } else { " " };
+                let dec = fmt_compact(m.perf.decode_tps_smooth);
+                let rhs = if w >= 22 {
+                    format!(" {dec} t/s")
+                } else {
+                    format!(" {dec}")
+                };
+                let name_w = w.saturating_sub(1 + rhs.chars().count());
+                let name_style = if i == d.focus {
+                    Style::default()
+                        .fg(pal::c(pal::WHITE))
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    txt
+                };
+                let rhs_rgb = if m.perf.decode_tps_smooth > 0.05 {
+                    pal::CYAN
+                } else {
+                    pal::TEXT_DIM
+                };
+                lines.push(Line::from(fit_spans(
+                    &[
+                        Span::styled(mark.to_string(), Style::default().fg(pal::c(pal::VIOLET))),
+                        Span::styled(truncate(&m.detected.name, name_w), name_style),
+                        Span::styled(rhs, Style::default().fg(pal::c(rhs_rgb))),
+                    ],
+                    w,
+                )));
+            }
+        };
+
+        if d.view == ViewMode::Models && d.models.len() > 1 {
+            push_models(&mut lines);
+        }
+
+        // 2. Throughput (or status if no model detected).
+        if active_model {
+            let dec = d.perf.decode_tps_smooth;
+            let prf = d.perf.prefill_tps_smooth;
+            let dec_col = if dec > 0.05 { pal::CYAN } else { pal::TEXT_DIM };
+            let prf_col = if prf > 0.05 {
+                pal::MAGENTA
+            } else {
+                pal::TEXT_DIM
+            };
+            let spans = if w >= 34 {
+                vec![
+                    Span::styled("DEC ", dim),
+                    Span::styled(
+                        format!("{} t/s", fmt_compact(dec)),
+                        Style::default()
+                            .fg(pal::c(dec_col))
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("  PRF ", dim),
+                    Span::styled(
+                        format!("{} t/s", fmt_compact(prf)),
+                        Style::default()
+                            .fg(pal::c(prf_col))
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]
+            } else if w >= 20 {
+                vec![
+                    Span::styled("DEC ", dim),
+                    Span::styled(
+                        fmt_compact(dec),
+                        Style::default()
+                            .fg(pal::c(dec_col))
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("  PRF ", dim),
+                    Span::styled(
+                        fmt_compact(prf),
+                        Style::default()
+                            .fg(pal::c(prf_col))
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]
+            } else {
+                vec![Span::styled(
+                    format!("{} t/s", fmt_compact(dec)),
+                    Style::default()
+                        .fg(pal::c(dec_col))
+                        .add_modifier(Modifier::BOLD),
+                )]
+            };
+            lines.push(Line::from(fit_spans(&spans, w)));
+        } else {
+            let msg = if d.status.is_empty() {
+                "waiting for server..."
+            } else {
+                d.status
+            };
+            lines.push(Line::styled(truncate(msg, w), dim));
+        }
+
+        // 3. Context usage.
+        if d.fade.ctx_max > 0 || d.fade.ctx_used > 0 {
+            let used = d.fade.ctx_used;
+            let max = d.fade.ctx_max;
+            let used_s = fmt_compact(used as f32);
+            let max_s = fmt_compact(max as f32);
+            let frac = if max > 0 {
+                (used.min(max) as f32 / max as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let pct = (frac * 100.0).round() as u32;
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            if max > 0 && w >= 34 {
+                let prefix = format!("CTX {used_s}/{max_s} ");
+                let suffix = format!(" {pct}%");
+                let bar_w = w.saturating_sub(prefix.len() + suffix.len()).clamp(4, 16);
+                spans.push(Span::styled("CTX ", dim));
+                spans.push(Span::styled(format!("{used_s}/{max_s} "), txt));
+                spans.extend(gauge(frac, None, bar_w, GaugeStyle::Vu));
+                spans.push(Span::styled(suffix, Style::default().fg(pal::vu(frac))));
+            } else if max > 0 && w >= 18 {
+                spans.push(Span::styled("CTX ", dim));
+                spans.push(Span::styled(format!("{used_s}/{max_s} "), txt));
+                spans.push(Span::styled(
+                    format!("{pct}%"),
+                    Style::default().fg(pal::vu(frac)),
+                ));
+            } else if max > 0 {
+                spans.push(Span::styled("CTX ", dim));
+                spans.push(Span::styled(
+                    format!("{pct}%"),
+                    Style::default().fg(pal::vu(frac)),
+                ));
+            } else {
+                spans.push(Span::styled("CTX ", dim));
+                spans.push(Span::styled(used_s, txt));
+            }
+            lines.push(Line::from(fit_spans(&spans, w)));
+        }
+
+        // 4. GPUs (one line each).
+        if d.gpus.is_empty() {
+            if let Some(err) = d.gpu_error {
+                lines.push(Line::styled(truncate(&format!("GPU: {err}"), w), dim));
+            }
+        } else {
+            for g in d.gpus {
+                let util = g.utilization_gpu.clamp(0.0, 100.0);
+                let util_col = pal::vu(util / 100.0);
+                let vram_frac = if g.mem_total_mb > 0 {
+                    (g.mem_used_mb as f32 / g.mem_total_mb as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let used_g = g.mem_used_mb as f32 / 1024.0;
+                let tot_g = g.mem_total_mb as f32 / 1024.0;
+                let mut spans = vec![
+                    Span::styled(format!("G{} ", g.index), dim),
+                    Span::styled(
+                        format!("{util:.0}%"),
+                        Style::default().fg(util_col).add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                if g.mem_total_mb > 0 && w >= 24 {
+                    spans.push(Span::styled(
+                        format!(" {used_g:.1}/{tot_g:.1}G"),
+                        Style::default().fg(pal::vu(vram_frac)),
+                    ));
+                } else if g.mem_total_mb > 0 && w >= 14 {
+                    spans.push(Span::styled(
+                        format!(" {used_g:.0}/{tot_g:.0}G"),
+                        Style::default().fg(pal::vu(vram_frac)),
+                    ));
+                }
+                if w >= 24 {
+                    if let Some(t) = g.temperature {
+                        let t_col = pal::vu(((t - 40.0) / 50.0).clamp(0.0, 1.0));
+                        spans.push(Span::styled(
+                            format!(" {t:.0}°"),
+                            Style::default().fg(t_col),
+                        ));
+                    }
+                }
+                if w >= 34 && g.power_watts > 0.0 {
+                    spans.push(Span::styled(format!(" {:.0}W", g.power_watts), dim));
+                }
+                lines.push(Line::from(fit_spans(&spans, w)));
+            }
+        }
+
+        // 5. System RAM.
+        let host = &d.perf.bw.host;
+        if let (Some(total), Some(avail)) = (host.mem_total_bytes, host.mem_available_bytes) {
+            let total_f = total.max(1) as f32;
+            let frac = (total.saturating_sub(avail) as f32 / total_f).clamp(0.0, 1.0);
+            let used_g = frac * total_f / 1e9;
+            let tot_g = total_f / 1e9;
+            let text_str = if w >= 20 {
+                format!("{used_g:.1}/{tot_g:.1}G {:.0}%", frac * 100.0)
+            } else {
+                format!("{used_g:.0}/{tot_g:.0}G")
+            };
+            lines.push(Line::from(fit_spans(
+                &[
+                    Span::styled("RAM ", dim),
+                    Span::styled(text_str, Style::default().fg(pal::vu(frac))),
+                ],
+                w,
+            )));
+        }
+
+        // 6. Session totals.
+        if active_model {
+            let reqs = d.perf.finished;
+            let toks = fmt_compact(d.perf.session_decoded as f32);
+            let pk = fmt_compact(d.perf.peak_decode_tps);
+            let summary = if w >= 28 {
+                format!("REQ {reqs}  TOK {toks}  pk {pk}")
+            } else {
+                format!("REQ {reqs} TOK {toks}")
+            };
+            lines.push(Line::styled(truncate(&summary, w), dim));
+        }
+
+        // 7. Multi-model list (when not already shown at top for Compare view).
+        if d.view != ViewMode::Models && d.models.len() > 1 {
+            push_models(&mut lines);
+        }
+
+        // 8. Active alerts or status line if space remains.
+        for a in d.alerts {
+            if lines.len() >= body_h {
+                break;
+            }
+            lines.push(Line::styled(
+                truncate(&format!("⚠ {}", a.text), w),
+                Style::default().fg(pal::c(pal::RED)),
+            ));
+        }
+        if active_model && !d.status.is_empty() && lines.len() < body_h {
+            lines.push(Line::styled(truncate(d.status, w), dim));
+        }
+
+        lines.truncate(body_h);
+        frame.render_widget(Paragraph::new(Text::from(lines)), body_area);
+
+        // Bottom row: alert banner or compact key hints.
+        if has_banner {
+            if let Some(alert) = d.alert_banner {
+                let bot = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
+                self.render_alert_banner(frame, bot, alert, d.alerts.len());
+            }
+        } else if has_footer {
+            let bot = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
+            let mut items: Vec<(&str, &str)> = vec![("q", "quit")];
+            if let Some(r) = d.replay {
+                items.push(("␣", if r.paused { "play" } else { "pause" }));
+                items.push(("[]", "seek"));
+                items.push(("<>", "spd"));
+            } else {
+                items.push(("r", "rescan"));
+            }
+            items.push(("t", "theme"));
+            if d.models.len() > 1 {
+                items.push(("↹", "model"));
+            }
+            let cost = |it: &[(&str, &str)]| -> usize {
+                it.iter()
+                    .map(|(k, l)| k.chars().count() + l.chars().count() + 3)
+                    .sum()
+            };
+            while cost(&items) > w && items.len() > 1 {
+                items.pop();
+            }
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            if cost(&items) <= w {
+                for (k, l) in items {
+                    spans.push(Span::styled(
+                        format!(" {k}"),
+                        Style::default()
+                            .fg(pal::c(pal::TEXT))
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    spans.push(Span::styled(format!(" {l}"), dim));
+                }
+            } else if w >= 2 {
+                spans.push(Span::styled(
+                    " q",
+                    Style::default()
+                        .fg(pal::c(pal::TEXT))
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            frame.render_widget(Paragraph::new(Line::from(spans)), bot);
         }
     }
 
@@ -306,6 +732,7 @@ impl Renderer {
         let gpu_rows = (3 * n_gpus.max(1) as u16 + 2).max(9) + gpu_gap + ram_gap + ram_rows;
         let show_requests = h >= 22;
         let show_ctx = h >= 16;
+        let show_activity = h >= 18;
         let req_h = if show_requests { 7 } else { 0 };
         // The landscape is a picture and wants every row it can get. Where
         // it cannot be drawn the flat map stands in, laid out as `m` is.
@@ -321,6 +748,12 @@ impl Renderer {
         };
 
         let constraints: Vec<Constraint> = match d.view {
+            ViewMode::All if !show_activity => vec![
+                Constraint::Min(6),
+                Constraint::Length(ctx_h),
+                Constraint::Length(0),
+                Constraint::Length(0),
+            ],
             ViewMode::All => vec![
                 Constraint::Length(gpu_rows),
                 Constraint::Length(ctx_h),
@@ -352,20 +785,37 @@ impl Renderer {
             .split(area);
 
         if rows[0].height > 0 {
-            let split = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
-                .split(rows[0]);
-            self.render_throughput(frame, split[0], d);
-            self.render_gpus(frame, split[1], d);
+            if rows[0].width < 56 {
+                if rows[0].height >= 10 {
+                    let stack = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Length(5), Constraint::Min(5)])
+                        .split(rows[0]);
+                    self.render_throughput(frame, stack[0], d);
+                    self.render_gpus(frame, stack[1], d);
+                } else {
+                    self.render_throughput(frame, rows[0], d);
+                }
+            } else {
+                let split = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+                    .split(rows[0]);
+                self.render_throughput(frame, split[0], d);
+                self.render_gpus(frame, split[1], d);
+            }
         }
         if rows[1].height > 0 {
-            let split = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
-                .split(rows[1]);
-            self.render_context(frame, split[0], d);
-            self.render_spec(frame, split[1], d);
+            if rows[1].width < 56 {
+                self.render_context(frame, rows[1], d);
+            } else {
+                let split = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+                    .split(rows[1]);
+                self.render_context(frame, split[0], d);
+                self.render_spec(frame, split[1], d);
+            }
         }
         if rows[2].height > 0 {
             match d.view {
@@ -373,6 +823,7 @@ impl Renderer {
                 ViewMode::Landscape if landscape => self.render_landscape(frame, rows[2], d),
                 ViewMode::Balance => self.render_balance(frame, rows[2], d),
                 ViewMode::MoE | ViewMode::Landscape => self.render_experts(frame, rows[2], d),
+                _ if rows[2].width < 56 => self.render_layers(frame, rows[2], d),
                 _ => {
                     let split = Layout::default()
                         .direction(Direction::Horizontal)
@@ -1254,7 +1705,7 @@ impl Renderer {
         let spark_rows = area.height.saturating_sub(2) as usize;
         if spark_rows > 0 {
             let label_w = 3;
-            let left_w = ((w - label_w) * 3 / 5).max(8);
+            let left_w = (w.saturating_sub(label_w) * 3 / 5).max(8);
             let right_w = w.saturating_sub(label_w + left_w + 2);
             let util_h: Vec<f32> = d
                 .perf
@@ -1369,7 +1820,7 @@ impl Renderer {
         spans.extend(legend);
         lines.push(Line::from(spans));
 
-        let spark_rows = area.height as usize - lines.len();
+        let spark_rows = (area.height as usize).saturating_sub(lines.len());
         if spark_rows > 0 {
             let label_w = 3;
             let hist: Vec<f32> = d.perf.bw.ram_used_hist.iter().copied().collect();
@@ -2337,7 +2788,7 @@ impl Renderer {
         let canvas = Rect::new(
             area.x + 1,
             area.y + 1,
-            area.width - 2,
+            area.width.saturating_sub(2),
             area.height.saturating_sub(3),
         );
         let (w, h) = (canvas.width as usize, canvas.height as usize * 2);
@@ -3217,8 +3668,59 @@ impl Renderer {
 
 impl Renderer {
     fn render_settings(&self, frame: &mut Frame, area: Rect, form: &SettingsForm) {
-        let width = area.width.saturating_sub(4).min(96);
-        let height = (form.fields.len() as u16 + 7).min(area.height.saturating_sub(2));
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let dim = Style::default().fg(pal::c(pal::TEXT_DIM));
+        if area.width < 16 || area.height < 5 {
+            frame.render_widget(Clear, area);
+            let w = area.width as usize;
+            let f = &form.fields[form.selected];
+            let value = match (&form.editing, f.kind) {
+                (Some(buf), _) => format!("{buf}▏"),
+                (_, Kind::Choice(_)) => format!("‹{}›", f.value),
+                _ => f.value.clone(),
+            };
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            lines.push(Line::styled(
+                truncate(&format!("{}: {value}", f.label), w),
+                Style::default()
+                    .fg(pal::c(pal::accent(pal::CYAN)))
+                    .add_modifier(Modifier::BOLD),
+            ));
+            if area.height >= 2 {
+                if let Some(e) = &form.error {
+                    lines.push(Line::styled(
+                        truncate(e, w),
+                        Style::default().fg(pal::c(pal::MAGENTA)),
+                    ));
+                } else {
+                    lines.push(Line::styled(truncate(&f.help, w), dim));
+                }
+            }
+            if area.height >= 3 {
+                let hint = if form.editing.is_some() {
+                    "enter esc"
+                } else {
+                    "↑↓ ←→ a w esc"
+                };
+                lines.push(Line::styled(truncate(hint, w), dim));
+            }
+            frame.render_widget(Paragraph::new(lines), area);
+            return;
+        }
+
+        let tight = area.width < 24 || area.height < 10;
+        let width = if tight {
+            area.width.min(96)
+        } else {
+            area.width.saturating_sub(4).min(96)
+        };
+        let height = if tight {
+            (form.fields.len() as u16 + 7).min(area.height)
+        } else {
+            (form.fields.len() as u16 + 7).min(area.height.saturating_sub(2))
+        };
         let rect = Rect {
             x: area.x + (area.width - width) / 2,
             y: area.y + (area.height - height) / 2,
@@ -3230,12 +3732,29 @@ impl Renderer {
         let block = panel(title, pal::CYAN);
         let inner = block.inner(rect);
         frame.render_widget(block, rect);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
 
         let w = inner.width as usize;
-        let label_w = 20;
-        let dim = Style::default().fg(pal::c(pal::TEXT_DIM));
+        let h = inner.height as usize;
+        let want_spacers = h >= form.fields.len() + 4;
+        let chrome_rows = if want_spacers {
+            4
+        } else if h >= 3 {
+            2
+        } else {
+            h.saturating_sub(1)
+        };
+        let vis = h.saturating_sub(chrome_rows).max(1);
+        let top = form
+            .selected
+            .saturating_sub(vis - 1)
+            .min(form.fields.len().saturating_sub(vis));
+        let label_w = 20.min(w / 2);
+
         let mut lines: Vec<Line> = Vec::new();
-        for (i, f) in form.fields.iter().enumerate() {
+        for (i, f) in form.fields.iter().enumerate().skip(top).take(vis) {
             let sel = i == form.selected;
             let fg = if sel {
                 pal::accent(pal::CYAN)
@@ -3263,7 +3782,7 @@ impl Renderer {
             let room = w.saturating_sub(label_w + 3 + tags.chars().count());
             let mut spans = vec![
                 Span::styled(if sel { " ▸ " } else { "   " }, style),
-                Span::styled(format!("{:<label_w$}", f.label), style),
+                Span::styled(truncate(&format!("{:<label_w$}", f.label), label_w), style),
                 Span::styled(truncate(&value, room), style),
                 Span::styled(tags, Style::default().fg(pal::c(pal::AMBER))),
             ];
@@ -3271,41 +3790,49 @@ impl Renderer {
             if sel {
                 spans.push(Span::styled(" ".repeat(w.saturating_sub(used)), style));
             }
-            lines.push(Line::from(spans));
+            lines.push(Line::from(fit_spans(&spans, w)));
         }
-        lines.push(Line::raw(""));
-        let help = &form.fields[form.selected].help;
-        lines.push(match &form.error {
-            Some(e) => Line::styled(
-                truncate(&format!(" {e}"), w),
-                Style::default().fg(pal::c(pal::MAGENTA)),
-            ),
-            None => Line::styled(truncate(&format!(" {help}"), w), dim),
-        });
-        lines.push(Line::raw(""));
-        let keys: &[(&str, &str)] = if form.editing.is_some() {
-            &[("enter", "done"), ("esc", "cancel")]
-        } else {
-            &[
-                ("↑↓", "select"),
-                ("←→/enter", "change"),
-                ("d", "default"),
-                ("a", "apply now"),
-                ("w", "save as default"),
-                ("esc", "close"),
-            ]
-        };
-        let mut spans = Vec::new();
-        for (k, label) in keys {
-            spans.push(Span::styled(
-                format!(" {k}"),
-                Style::default()
-                    .fg(pal::c(pal::TEXT))
-                    .add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled(format!(" {label} "), dim));
+        if want_spacers {
+            lines.push(Line::raw(""));
         }
-        lines.push(Line::from(fit_spans(&spans, w)));
+        if h >= 2 {
+            let help = &form.fields[form.selected].help;
+            lines.push(match &form.error {
+                Some(e) => Line::styled(
+                    truncate(&format!(" {e}"), w),
+                    Style::default().fg(pal::c(pal::MAGENTA)),
+                ),
+                None => Line::styled(truncate(&format!(" {help}"), w), dim),
+            });
+        }
+        if want_spacers {
+            lines.push(Line::raw(""));
+        }
+        if h >= 3 {
+            let keys: &[(&str, &str)] = if form.editing.is_some() {
+                &[("enter", "done"), ("esc", "cancel")]
+            } else {
+                &[
+                    ("↑↓", "select"),
+                    ("←→/enter", "change"),
+                    ("d", "default"),
+                    ("a", "apply now"),
+                    ("w", "save as default"),
+                    ("esc", "close"),
+                ]
+            };
+            let mut spans = Vec::new();
+            for (k, label) in keys {
+                spans.push(Span::styled(
+                    format!(" {k}"),
+                    Style::default()
+                        .fg(pal::c(pal::TEXT))
+                        .add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::styled(format!(" {label} "), dim));
+            }
+            lines.push(Line::from(fit_spans(&spans, w)));
+        }
         frame.render_widget(Paragraph::new(lines), inner);
     }
 }
@@ -3326,9 +3853,15 @@ fn fmt_unix(ts: f64) -> String {
 
 impl Renderer {
     fn render_log(&self, frame: &mut Frame, area: Rect, log: &Result<LogSummary, String>) {
-        let width = area.width.saturating_sub(4).min(120);
+        let tight = area.width < 24 || area.height < 8;
+        let width = if tight {
+            area.width.min(120)
+        } else {
+            area.width.saturating_sub(4).min(120)
+        };
         // An error needs four lines, the tables the whole screen.
         let height = match log {
+            Ok(_) if tight => area.height,
             Ok(_) => area.height.saturating_sub(2),
             Err(_) => 6.min(area.height),
         };
@@ -3342,6 +3875,9 @@ impl Renderer {
         let block = panel(" ◆ LOG DATABASE ", pal::GREEN);
         let inner = block.inner(rect);
         frame.render_widget(block, rect);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
         let w = inner.width as usize;
         let h = inner.height as usize;
         let text = Style::default().fg(pal::c(pal::TEXT));
@@ -3487,9 +4023,18 @@ impl Renderer {
     /// The benchmark table (`B`): one row per prompt length, filled in as
     /// the run goes, opened by itself when it ends.
     fn render_bench(&self, frame: &mut Frame, area: Rect, run: &BenchSession) {
-        let width = area.width.saturating_sub(4).min(110);
+        let tight = area.width < 24 || area.height < 8;
+        let width = if tight {
+            area.width.min(110)
+        } else {
+            area.width.saturating_sub(4).min(110)
+        };
         let rows = run.plan.len() + usize::from(!run.skipped.is_empty());
-        let height = ((rows + 13) as u16).min(area.height.saturating_sub(2));
+        let height = if tight {
+            ((rows + 13) as u16).min(area.height)
+        } else {
+            ((rows + 13) as u16).min(area.height.saturating_sub(2))
+        };
         let rect = Rect {
             x: area.x + (area.width - width) / 2,
             y: area.y + (area.height - height) / 2,
@@ -3500,6 +4045,9 @@ impl Renderer {
         let block = panel(" ◆ BENCHMARK ", pal::AMBER);
         let inner = block.inner(rect);
         frame.render_widget(block, rect);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
         let w = inner.width as usize;
         let h = inner.height as usize;
         let text = Style::default().fg(pal::c(pal::TEXT));
@@ -3653,8 +4201,17 @@ impl Renderer {
         sel: usize,
         d: &Dashboard,
     ) {
-        let width = area.width.saturating_sub(4).min(100);
-        let height = area.height.saturating_sub(2).min(26);
+        let tight = area.width < 24 || area.height < 8;
+        let width = if tight {
+            area.width.min(100)
+        } else {
+            area.width.saturating_sub(4).min(100)
+        };
+        let height = if tight {
+            area.height.min(26)
+        } else {
+            area.height.saturating_sub(2).min(26)
+        };
         let rect = Rect {
             x: area.x + (area.width - width) / 2,
             y: area.y + (area.height - height) / 2,
@@ -3665,6 +4222,9 @@ impl Renderer {
         let block = panel(" ◆ DECODE SPEED vs CONTEXT ", pal::CYAN);
         let inner = block.inner(rect);
         frame.render_widget(block, rect);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
         let w = inner.width as usize;
         let h = inner.height as usize;
         let text = Style::default().fg(pal::c(pal::TEXT));
@@ -5184,6 +5744,9 @@ fn vmeter(frac: f32, hold: f32, height: usize, width: usize) -> Vec<Vec<Span<'st
 /// Cut a run of spans to `width` cells, ending with an ellipsis if anything
 /// was lost, so a narrow column never shows a half-word.
 fn fit_spans(spans: &[Span<'static>], width: usize) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
     let total: usize = spans.iter().map(|s| s.content.chars().count()).sum();
     if total <= width {
         return spans.to_vec();
@@ -6697,6 +7260,162 @@ mod tests {
         let gpus = [GpuStats::default()];
         assert_eq!(energy_text(0.30, &gpus, 80), "GPU energy no power readings");
         assert_eq!(energy_text(0.30, &[], 80), "GPU energy no GPU telemetry");
+    }
+
+    #[test]
+    fn tiny_terminals_render_core_metrics_without_panicking() {
+        use crate::alerts::{Alert, Kind as AlertKind, Subject};
+        use crate::config::Args;
+        use clap::Parser;
+        use ratatui::backend::TestBackend;
+
+        let model = crate::demo::demo_models(4096, 1).remove(0);
+        let gpus = vec![crate::gpu::DemoGpu::new(0).step(0.6)];
+        let (mut perf, live) = (PerfTracker::new(), LiveStats::default());
+        perf.decode_tps_smooth = 42.5;
+        perf.prefill_tps_smooth = 310.0;
+        let mut fade = FadeState::new();
+        fade.ctx_used = 1024;
+        fade.ctx_max = 4096;
+        let (attention, generated) = (TokenBuffer::new(8), GeneratedText::new());
+        let camera = Camera::new();
+        let views = [ModelView {
+            detected: &model,
+            perf: &perf,
+            live: &live,
+            fade: &fade,
+            experts: None,
+            num_layers: model.n_layers(),
+            num_heads: model.n_heads(),
+            regression: None,
+        }];
+        let energy = GpuEnergy::default();
+        let renderer = Renderer::new(pal::get_theme("defrag"), 0, 0, 1);
+
+        let draw = |w: u16,
+                    h: u16,
+                    view: ViewMode,
+                    alert_banner: Option<&Alert>,
+                    settings: Option<&SettingsForm>|
+         -> String {
+            let alerts_slice = alert_banner.map(std::slice::from_ref).unwrap_or(&[]);
+            let dash = Dashboard {
+                models: &views,
+                focus: 0,
+                detected: Some(&model),
+                gpus: &gpus,
+                gpu_error: None,
+                fade: &fade,
+                perf: &perf,
+                live: &live,
+                attention: &attention,
+                generated: &generated,
+                num_layers: model.n_layers(),
+                num_heads: model.n_heads(),
+                view,
+                camera: &camera,
+                status: "ok",
+                theme_name: "defrag",
+                demo: false,
+                experts: None,
+                gpu_backend: Some("nvml"),
+                settings,
+                log: None,
+                ctx_speed: None,
+                energy: &energy,
+                alerts: alerts_slice,
+                alert_banner,
+                regress_off: None,
+                replay: None,
+                bench: None,
+                bench_running: false,
+                gpu_info: None,
+                gpu_hist: &GPU_HIST_NONE,
+                gpu_sel: 0,
+                gpu_scroll: 0,
+            };
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    renderer.render_view(frame, area, &dash);
+                    if let Some(form) = dash.settings {
+                        renderer.render_settings(frame, area, form);
+                    }
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            (0..h)
+                .map(|y| {
+                    (0..w)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let all_views = [
+            ViewMode::All,
+            ViewMode::Perf,
+            ViewMode::Heatmap,
+            ViewMode::MoE,
+            ViewMode::Landscape,
+            ViewMode::Balance,
+            ViewMode::Bandwidth,
+            ViewMode::Models,
+            ViewMode::Gpus,
+        ];
+        let sizes = [
+            (1, 1),
+            (8, 1),
+            (16, 2),
+            (20, 4),
+            (24, 1),
+            (30, 6),
+            (40, 10),
+            (43, 13),
+            (50, 15),
+            (60, 18),
+        ];
+        for view in all_views {
+            for (w, h) in sizes {
+                draw(w, h, view, None, None);
+            }
+        }
+
+        for (w, h) in [(40, 10), (30, 6)] {
+            let text = draw(w, h, ViewMode::All, None, None);
+            assert!(text.contains(&model.name), "{w}x{h}:\n{text}");
+            assert!(text.contains("DEC"), "{w}x{h}:\n{text}");
+            assert!(text.contains("CTX"), "{w}x{h}:\n{text}");
+            assert!(text.contains("G0"), "{w}x{h}:\n{text}");
+        }
+
+        let one_row = draw(24, 1, ViewMode::All, None, None);
+        assert!(one_row.contains("t/s"), "24x1:\n{one_row}");
+        assert!(one_row.contains(&model.name[..4]), "24x1:\n{one_row}");
+
+        let alert = Alert {
+            kind: AlertKind::Hot,
+            subject: Subject::Gpu(0),
+            text: "GPU 0 at 88°C".into(),
+            tag: "HOT G0".into(),
+            since: Instant::now(),
+            announced: true,
+        };
+        let with_alert = draw(30, 6, ViewMode::All, Some(&alert), None);
+        assert!(with_alert.contains("ALERT"), "{with_alert}");
+
+        let mut form = SettingsForm::new(&Args::parse_from(["llm-visuals"]));
+        form.selected = form.fields.len() - 1;
+        for (w, h) in [(30, 6), (14, 3)] {
+            let settings_txt = draw(w, h, ViewMode::All, None, Some(&form));
+            assert!(
+                settings_txt.contains("Endpoint"),
+                "{w}x{h}:\n{settings_txt}"
+            );
+        }
     }
 }
 
