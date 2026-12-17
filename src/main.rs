@@ -309,10 +309,12 @@ async fn discover(args: &Args, auth: &HttpAuth) -> (Vec<DetectedModel>, Option<S
     // `llama-server -hf owner/repo:quant` does not put a local GGUF path on
     // its command line. Current llama.cpp exposes the resolved path via
     // `/props`; use it so layer counts and tensor layout remain available.
-    // `/props` also says whether a vision projector actually loaded.
+    // `/props` also says whether a vision projector actually loaded. The
+    // Strata family answers `/props` the same way, and a `.basalt` pack
+    // names itself there — read it for the same layer/expert metadata.
     let mut probes = tokio::task::JoinSet::new();
     for (index, model) in found.iter().enumerate() {
-        if model.engine == "llama.cpp" {
+        if model.engine == "llama.cpp" || strata::is_family(&model.engine) {
             if let Some(port) = model.port {
                 let auth = auth_for(model, auth);
                 let host = model.host.clone();
