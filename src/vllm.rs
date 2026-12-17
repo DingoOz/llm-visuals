@@ -91,15 +91,209 @@ pub struct VllmCounters {
     pub prompt_includes_cached: bool,
 }
 
+/// How one engine spells vLLM's Prometheus counters. Several servers either
+/// fork vLLM's metrics module (Sonar, formerly Aphrodite) or copy its names
+/// under their own prefix (LMDeploy, TensorRT-LLM); the rest map their own
+/// names onto vLLM's (mistral.rs, TGI). Each is read by the same parser and
+/// the same [`VllmAdapter`].
+#[derive(Debug)]
+pub struct Dialect {
+    /// The `DetectedModel::engine` names served by this dialect.
+    pub engines: &'static [&'static str],
+    /// Metric-name prefixes, tried in order.
+    pub prefixes: &'static [&'static str],
+    /// Where the Prometheus text is served.
+    pub path: &'static str,
+    /// `(the engine's name, vLLM's name)` after the prefix is cut.
+    pub aliases: &'static [(&'static str, &'static str)],
+    /// Whether the prompt counter counts the cached prefix too.
+    pub prompt_includes_cached: bool,
+    /// The prompt counter moves when a request is admitted, not as the
+    /// prefill runs, so a rate taken from its windowed deltas is no rate.
+    pub prompt_at_admission: bool,
+    /// The generated-token counter moves only when a request ends, so a
+    /// request in flight has no phase to show (see `LiveStats::phase_unknown`).
+    pub tokens_at_completion: bool,
+    /// A sample (prefix included) whose presence names the engine in a
+    /// scraped body.
+    pub marker: &'static str,
+    /// Whether the cached part of a prompt is counted in tokens. Where it is
+    /// not, the cache hit is unknown rather than 0.
+    pub reports_cache: bool,
+}
+
+pub static VLLM: Dialect = Dialect {
+    engines: &["vllm"],
+    prefixes: &["vllm:"],
+    path: "/metrics",
+    aliases: &[],
+    prompt_includes_cached: true,
+    prompt_at_admission: false,
+    tokens_at_completion: false,
+    marker: "vllm:",
+    reports_cache: true,
+};
+
+/// Sonar (`sonar serve`; Aphrodite until its rename, whose builds still
+/// carry `aphrodite:`): vLLM's v1 metrics module under its own prefix.
+pub static SONAR: Dialect = Dialect {
+    engines: &["sonar", "aphrodite"],
+    prefixes: &["sonar:", "aphrodite:"],
+    path: "/metrics",
+    aliases: &[],
+    prompt_includes_cached: true,
+    prompt_at_admission: false,
+    tokens_at_completion: false,
+    marker: "sonar:generation_tokens_total",
+    reports_cache: true,
+};
+
+/// LMDeploy (`lmdeploy serve api_server`): vLLM's names, moved per
+/// iteration, with its own spelling of the KV gauge and inter-token
+/// latency. On by default; `--disable-metrics` turns it off.
+pub static LMDEPLOY: Dialect = Dialect {
+    engines: &["lmdeploy"],
+    prefixes: &["lmdeploy:"],
+    path: "/metrics",
+    aliases: &[
+        ("gpu_cache_usage_perc", "kv_cache_usage_perc"),
+        ("iter_token_latency_sum", "inter_token_latency_seconds_sum"),
+        ("cached_tokens_total", "prompt_tokens_cached_total"),
+    ],
+    prompt_includes_cached: true,
+    prompt_at_admission: false,
+    tokens_at_completion: false,
+    marker: "lmdeploy:generation_tokens_total",
+    reports_cache: true,
+};
+
+/// TensorRT-LLM (`trtllm-serve`): `trtllm_` samples at
+/// `/prometheus/metrics` (its `/metrics` is a JSON list of iteration
+/// stats). Token counters move when a request finishes; the decode-time
+/// histogram is the request's decode span, which is what vLLM's ITL sum is.
+pub static TRTLLM: Dialect = Dialect {
+    engines: &["trtllm"],
+    prefixes: &["trtllm_"],
+    path: "/prometheus/metrics",
+    aliases: &[
+        (
+            "request_decode_time_seconds_sum",
+            "inter_token_latency_seconds_sum",
+        ),
+        (
+            "spec_decode_accepted_tokens_total",
+            "spec_decode_num_accepted_tokens_per_pos_total",
+        ),
+    ],
+    prompt_includes_cached: true,
+    prompt_at_admission: false,
+    tokens_at_completion: true,
+    marker: "trtllm_generation_tokens_total",
+    reports_cache: false,
+};
+
+/// mistral.rs (`mistralrs serve`): its own engine counters, moved per step.
+/// The prefill counter is the compute done, so a reused prefix is not in it.
+pub static MISTRALRS: Dialect = Dialect {
+    engines: &["mistralrs"],
+    prefixes: &["mistralrs_"],
+    path: "/metrics",
+    aliases: &[
+        ("prefill_tokens_processed_total", "prompt_tokens_total"),
+        ("decode_tokens_processed_total", "generation_tokens_total"),
+        ("sequences_running", "num_requests_running"),
+        ("sequences_completed_total", "request_success_total"),
+        ("speculative_drafts_total", "spec_decode_num_drafts_total"),
+        (
+            "speculative_draft_tokens_proposed_total",
+            "spec_decode_num_draft_tokens_total",
+        ),
+        (
+            "speculative_draft_tokens_accepted_total",
+            "spec_decode_num_accepted_tokens_total",
+        ),
+        (
+            "speculative_draft_tokens_accepted_per_pos_total",
+            "spec_decode_num_accepted_tokens_per_pos_total",
+        ),
+    ],
+    prompt_includes_cached: false,
+    prompt_at_admission: false,
+    tokens_at_completion: false,
+    marker: "mistralrs_decode_tokens_processed_total",
+    reports_cache: false,
+};
+
+/// Hugging Face TGI (`text-generation-launcher`). Its histograms are
+/// recorded per request: the prompt length when the request is validated,
+/// the generated count and the inference time when it ends. TGI measures
+/// no time to first token; the inference time (prefill and decode) over the
+/// tokens generated is TGI's own `time_per_token`.
+pub static TGI: Dialect = Dialect {
+    engines: &["tgi"],
+    prefixes: &["tgi_"],
+    path: "/metrics",
+    aliases: &[
+        ("request_input_length_sum", "prompt_tokens_total"),
+        ("request_generated_tokens_sum", "generation_tokens_total"),
+        ("batch_current_size", "num_requests_running"),
+        ("request_success", "request_success_total"),
+        (
+            "request_inference_duration_sum",
+            "inter_token_latency_seconds_sum",
+        ),
+    ],
+    prompt_includes_cached: true,
+    prompt_at_admission: true,
+    tokens_at_completion: true,
+    marker: "tgi_request_count",
+    reports_cache: false,
+};
+
+/// Every dialect, in the order a scraped body is tested against them.
+pub static DIALECTS: &[&Dialect] = &[&VLLM, &SONAR, &LMDEPLOY, &TRTLLM, &MISTRALRS, &TGI];
+
+/// The dialect an engine's metrics are read in.
+pub fn dialect_for(engine: &str) -> Option<&'static Dialect> {
+    DIALECTS
+        .iter()
+        .copied()
+        .find(|d| d.engines.contains(&engine))
+}
+
+/// The dialect whose samples a scraped body carries, vLLM's last: a fork
+/// can keep a stray `vllm:` sample beside its own.
+pub fn dialect_in(body: &str) -> Option<&'static Dialect> {
+    DIALECTS
+        .iter()
+        .copied()
+        .filter(|d| d.engines[0] != "vllm")
+        .find(|d| body.contains(d.marker))
+        .or_else(|| body.contains(VLLM.marker).then_some(&VLLM))
+}
+
 /// Parse the Prometheus text exposition for the engine-wide counters we
-/// need. `None` when the body carries no `vllm:` token counters (e.g. the
-/// 404 page a llama.cpp server answers `/metrics` with).
+/// need. `None` when the body carries no `vllm:` samples (e.g. the 404 page
+/// a llama.cpp server answers `/metrics` with).
+#[cfg(test)]
 pub fn parse_vllm_metrics(body: &str) -> Option<VllmCounters> {
+    parse_metrics(body, &VLLM)
+}
+
+/// Parse one engine's Prometheus text through its [`Dialect`]. `None` when
+/// the body carries none of that engine's samples. A server that has served
+/// nothing yet reads as all zeros: TGI and TensorRT-LLM create a labelled
+/// sample on its first use, and a request missed while that baseline is
+/// missing would be the baseline.
+pub fn parse_metrics(body: &str, dialect: &Dialect) -> Option<VllmCounters> {
     let mut c = VllmCounters::default();
     let mut saw_tokens = false;
+    let mut saw_any = false;
+    // mistral.rs states its KV pool in blocks, not as a fraction.
+    let mut kv_blocks = (None::<f64>, None::<f64>);
 
     for line in body.lines() {
-        let Some(rest) = line.strip_prefix("vllm:") else {
+        let Some(rest) = dialect.prefixes.iter().find_map(|p| line.strip_prefix(p)) else {
             continue;
         };
         let mut it = rest.split_whitespace();
@@ -109,14 +303,22 @@ pub fn parse_vllm_metrics(body: &str) -> Option<VllmCounters> {
         let Some(val) = it.next().and_then(|v| v.parse::<f64>().ok()) else {
             continue;
         };
+        saw_any = true;
         // vLLM glues the label block to the metric name
         // (`prompt_tokens_total{engine="0",...}`); cut at the first `{`.
         let (name, labels) = match head.find('{') {
             Some(i) => (&head[..i], Some(head[i + 1..].trim_end_matches('}'))),
             None => (head, None),
         };
+        let name = dialect
+            .aliases
+            .iter()
+            .find(|(theirs, _)| *theirs == name)
+            .map_or(name, |(_, ours)| *ours);
 
         match name {
+            "kv_cache_blocks_active" => kv_blocks.0 = Some(kv_blocks.0.unwrap_or(0.0) + val),
+            "kv_cache_blocks_total" => kv_blocks.1 = Some(kv_blocks.1.unwrap_or(0.0) + val),
             "prompt_tokens_total" => {
                 c.prompt_total += val;
                 saw_tokens = true;
@@ -142,8 +344,11 @@ pub fn parse_vllm_metrics(body: &str) -> Option<VllmCounters> {
             "spec_decode_num_accepted_tokens_total" => c.spec_accepted += val,
             "spec_decode_num_accepted_tokens_per_pos_total" => {
                 if val > 0.0 {
+                    // TensorRT-LLM names the label `token_position`.
                     if let Some(p) = labels
-                        .and_then(|l| label_value(l, "position"))
+                        .and_then(|l| {
+                            label_value(l, "position").or_else(|| label_value(l, "token_position"))
+                        })
                         .and_then(|p| p.parse::<u32>().ok())
                     {
                         if !c.spec_positions.contains(&p) {
@@ -160,10 +365,15 @@ pub fn parse_vllm_metrics(body: &str) -> Option<VllmCounters> {
         }
     }
 
-    // A body carrying `vllm:` token counters is vLLM, whose prompt counter
-    // is the whole prompt, cached prefix included.
-    c.prompt_includes_cached = saw_tokens;
-    saw_tokens.then_some(c)
+    if c.kv_usage_perc.is_none() {
+        if let (Some(active), Some(total)) = kv_blocks {
+            c.kv_usage_perc = (total > 0.0).then(|| active / total);
+        }
+    }
+    // vLLM's prompt counter is the whole prompt, cached prefix included;
+    // mistral.rs counts only the prefill it computed.
+    c.prompt_includes_cached = saw_tokens && dialect.prompt_includes_cached;
+    saw_any.then_some(c)
 }
 
 /// Pull one label out of a `{k1="v1", k2="v2"}` set.
@@ -179,21 +389,22 @@ fn label_value(set: &str, key: &str) -> Option<String> {
     None
 }
 
-/// GET `/metrics` on `port` and guard the result against cross-wiring. The
-/// expected name is the alias (`--served-model-name`) or the model file's
-/// stem; a mismatch is fatal only when the label clearly belongs to another
-/// detected model listening on the same port — the signature of a
-/// container port-publish collision, where accepting would silently show
-/// the other model's counters.
-pub async fn poll_vllm(
+/// GET the dialect's metrics on `port` and guard the result against
+/// cross-wiring. The expected name is the alias (`--served-model-name`) or
+/// the model file's stem; a mismatch is fatal only when the label clearly
+/// belongs to another detected model listening on the same port — the
+/// signature of a container port-publish collision, where accepting would
+/// silently show the other model's counters.
+pub async fn poll_dialect(
     host: &str,
     port: u16,
+    dialect: &Dialect,
     expected_name: &str,
     other_models: &[(String, u16)],
     auth: &HttpAuth,
 ) -> Option<VllmCounters> {
-    let body = http_get(host, port, "/metrics", auth).await.ok()?;
-    let c = parse_vllm_metrics(&body)?;
+    let body = http_get(host, port, dialect.path, auth).await.ok()?;
+    let c = parse_metrics(&body, dialect)?;
     if c.model_name
         .as_deref()
         .is_some_and(|label| cross_wired(label, expected_name, port, other_models))
@@ -540,6 +751,7 @@ impl VllmAdapter {
             tiers: None,
             engine_label: None,
             engine_threads: None,
+            phase_unknown: false,
         };
 
         let spec = spec_active.then(|| SpecMetrics {
@@ -881,5 +1093,151 @@ mod tests {
         assert!(!cross_wired(label, "model", 8001, &others));
         // Matching name: accept.
         assert!(!cross_wired(label, "qwen38", 8000, &others));
+    }
+
+    #[test]
+    fn sonar_and_old_aphrodite_read_as_vllm() {
+        for prefix in ["sonar:", "aphrodite:"] {
+            let body = format!(
+                "{prefix}prompt_tokens_total{{engine=\"0\",model_name=\"q\"}} 100.0\n\
+                 {prefix}generation_tokens_total{{engine=\"0\",model_name=\"q\"}} 40.0\n\
+                 {prefix}num_requests_running{{engine=\"0\",model_name=\"q\"}} 1.0\n\
+                 {prefix}spec_decode_num_accepted_tokens_per_pos_total{{position=\"1\"}} 3.0\n"
+            );
+            let c = parse_metrics(&body, &SONAR).unwrap();
+            assert_eq!(
+                (c.prompt_total, c.generation_total, c.running),
+                (100.0, 40.0, 1.0)
+            );
+            assert_eq!(c.model_name.as_deref(), Some("q"));
+            assert_eq!(c.spec_positions, vec![1]);
+            assert!(c.prompt_includes_cached);
+            // vLLM's own parser does not read a fork's samples.
+            assert!(parse_vllm_metrics(&body).is_none());
+        }
+        assert!(std::ptr::eq(dialect_for("aphrodite").unwrap(), &SONAR));
+    }
+
+    #[test]
+    fn lmdeploy_spells_the_kv_gauge_and_latency_its_own_way() {
+        let body = "lmdeploy:prompt_tokens_total{model_name=\"m\",engine=\"0\"} 500.0\n\
+            lmdeploy:generation_tokens_total{model_name=\"m\",engine=\"0\"} 64.0\n\
+            lmdeploy:num_requests_running{model_name=\"m\",engine=\"0\"} 1.0\n\
+            lmdeploy:gpu_cache_usage_perc{model_name=\"m\",engine=\"0\"} 0.25\n\
+            lmdeploy:iter_token_latency_sum{model_name=\"m\",engine=\"0\"} 1.5\n\
+            lmdeploy:cached_tokens_total{model_name=\"m\",engine=\"0\"} 128.0\n\
+            lmdeploy:time_to_first_token_seconds_sum{model_name=\"m\",engine=\"0\"} 0.4\n\
+            lmdeploy:time_to_first_token_seconds_count{model_name=\"m\",engine=\"0\"} 1.0\n\
+            lmdeploy:request_success_total{finished_reason=\"stop\",model_name=\"m\",engine=\"0\"} 2.0\n";
+        let c = parse_metrics(body, &LMDEPLOY).unwrap();
+        assert_eq!(c.kv_usage_perc, Some(0.25));
+        assert_eq!(c.itl_sum, 1.5);
+        assert_eq!(c.cached_total, 128.0);
+        assert_eq!((c.ttft_sum, c.ttft_count, c.succeeded), (0.4, 1.0, 2.0));
+        assert!(std::ptr::eq(dialect_in(body).unwrap(), &LMDEPLOY));
+    }
+
+    #[test]
+    fn trtllm_counts_at_completion_under_its_own_prefix() {
+        let body = "trtllm_prompt_tokens_total{model_name=\"m\",engine_type=\"pytorch\"} 900.0\n\
+            trtllm_generation_tokens_total{model_name=\"m\",engine_type=\"pytorch\"} 300.0\n\
+            trtllm_request_success_total{model_name=\"m\",finished_reason=\"stop\"} 3.0\n\
+            trtllm_request_decode_time_seconds_sum{model_name=\"m\"} 6.0\n\
+            trtllm_spec_decode_num_drafts_total{model_name=\"m\"} 100.0\n\
+            trtllm_spec_decode_num_draft_tokens_total{model_name=\"m\"} 300.0\n\
+            trtllm_spec_decode_num_accepted_tokens_total{model_name=\"m\"} 200.0\n\
+            trtllm_spec_decode_accepted_tokens_total{model_name=\"m\",token_position=\"0\"} 90.0\n\
+            trtllm_spec_decode_accepted_tokens_total{model_name=\"m\",token_position=\"1\"} 60.0\n\
+            trtllm_spec_decode_accepted_tokens_total{model_name=\"m\",token_position=\"2\"} 50.0\n";
+        let c = parse_metrics(body, &TRTLLM).unwrap();
+        assert_eq!(
+            (c.prompt_total, c.generation_total, c.succeeded),
+            (900.0, 300.0, 3.0)
+        );
+        assert_eq!(c.itl_sum, 6.0);
+        assert_eq!(
+            (c.spec_drafts, c.spec_draft_tokens, c.spec_accepted),
+            (100.0, 300.0, 200.0)
+        );
+        assert_eq!(c.spec_positions.len(), 3);
+        assert_eq!(TRTLLM.path, "/prometheus/metrics");
+        assert!(TRTLLM.tokens_at_completion);
+    }
+
+    #[test]
+    fn mistralrs_counts_only_the_prefill_it_computed() {
+        let body = "mistralrs_prefill_tokens_processed_total 700\n\
+            mistralrs_decode_tokens_processed_total 120\n\
+            mistralrs_sequences_running 2\n\
+            mistralrs_sequences_completed_total{reason=\"stop\"} 4\n\
+            mistralrs_sequences_completed_total{reason=\"length\"} 1\n\
+            mistralrs_kv_cache_blocks_total 400\n\
+            mistralrs_kv_cache_blocks_active 100\n\
+            mistralrs_time_to_first_token_seconds_sum{method=\"POST\",path=\"/v1/chat/completions\",model=\"default\",status=\"200\"} 0.6\n\
+            mistralrs_time_to_first_token_seconds_count{method=\"POST\",path=\"/v1/chat/completions\",model=\"default\",status=\"200\"} 2\n\
+            mistralrs_speculative_draft_tokens_proposed_total 40\n\
+            mistralrs_speculative_draft_tokens_accepted_total 30\n\
+            mistralrs_speculative_draft_tokens_accepted_per_pos_total{position=\"0\"} 20\n";
+        let c = parse_metrics(body, &MISTRALRS).unwrap();
+        assert_eq!(
+            (c.prompt_total, c.generation_total, c.running),
+            (700.0, 120.0, 2.0)
+        );
+        assert_eq!(c.succeeded, 5.0);
+        assert_eq!(c.kv_usage_perc, Some(0.25));
+        assert_eq!(c.ttft_sum / c.ttft_count, 0.3);
+        assert_eq!((c.spec_draft_tokens, c.spec_accepted), (40.0, 30.0));
+        assert_eq!(c.spec_positions, vec![0]);
+        assert!(!c.prompt_includes_cached);
+        assert!(std::ptr::eq(dialect_in(body).unwrap(), &MISTRALRS));
+    }
+
+    #[test]
+    fn tgi_histograms_feed_the_shared_adapter() {
+        let body = "tgi_request_count 3\n\
+            tgi_request_success 2\n\
+            tgi_batch_current_size 1\n\
+            tgi_request_input_length_sum 1200\n\
+            tgi_request_input_length_count 3\n\
+            tgi_request_generated_tokens_sum 400\n\
+            tgi_request_inference_duration_sum 8\n\
+            tgi_request_inference_duration{quantile=\"0.5\"} 4\n";
+        let c = parse_metrics(body, &TGI).unwrap();
+        assert_eq!((c.prompt_total, c.generation_total), (1200.0, 400.0));
+        assert_eq!((c.running, c.succeeded, c.itl_sum), (1.0, 2.0, 8.0));
+        assert!(TGI.prompt_at_admission && TGI.tokens_at_completion);
+        assert!(std::ptr::eq(dialect_in(body).unwrap(), &TGI));
+    }
+
+    #[test]
+    fn a_server_that_has_served_nothing_reads_as_zeros() {
+        // TGI before its first request: gauges, no token histograms yet.
+        let c = parse_metrics("tgi_queue_size 0\ntgi_batch_current_size 0\n", &TGI).unwrap();
+        assert_eq!(
+            (c.prompt_total, c.generation_total, c.running),
+            (0.0, 0.0, 0.0)
+        );
+        // Not this engine's body at all.
+        assert!(parse_metrics("llamacpp:prompt_tokens_total 4\n", &TGI).is_none());
+        assert!(parse_metrics("<html>404</html>", &VLLM).is_none());
+    }
+
+    #[test]
+    fn a_body_names_its_own_dialect_before_vllm() {
+        assert!(std::ptr::eq(
+            dialect_in("vllm:generation_tokens_total 1\n").unwrap(),
+            &VLLM
+        ));
+        assert!(std::ptr::eq(
+            dialect_in("vllm:x 1\nsonar:generation_tokens_total{model_name=\"q\"} 1\n").unwrap(),
+            &SONAR
+        ));
+        assert!(dialect_in("llamacpp:prompt_tokens_total 1\n").is_none());
+        // Every engine a dialect serves finds it.
+        for d in DIALECTS {
+            for e in d.engines {
+                assert!(std::ptr::eq(dialect_for(e).unwrap(), *d), "{e}");
+            }
+        }
     }
 }

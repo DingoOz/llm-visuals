@@ -292,6 +292,15 @@ pub fn assess(p: &PerfTracker, gpus: &[GpuStats]) -> Verdict {
                 detail: format!("{:.0} tok/s ingest", p.prefill_tps_smooth),
             }
         }
+        // The server counts tokens only when a request ends: there is no
+        // phase, and no rate, to blame a stage for.
+        Phase::Busy => Verdict {
+            stage: None,
+            gpu: None,
+            bound: false,
+            headline: "busy".into(),
+            detail: "the server reports its tokens when the request ends".into(),
+        },
         Phase::Decode => {
             if disk_busy {
                 return Verdict {

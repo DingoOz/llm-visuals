@@ -200,7 +200,7 @@ fn ram_stream(perf: &PerfTracker, live: &LiveStats) -> (Option<f64>, Option<&'st
             None => (None, None),
         },
         // Prefill reads experts differently from the per-token counts.
-        Phase::Prefill => (None, None),
+        Phase::Prefill | Phase::Busy => (None, None),
     }
 }
 
@@ -372,6 +372,7 @@ fn model_out<'a>(row: Row<'a>, gpus: &[GpuStats], sys: &SystemOut, now: Instant)
             Phase::Idle => "idle",
             Phase::Prefill => "prefill",
             Phase::Decode => "decode",
+            Phase::Busy => "busy",
         },
         decode_tps: f(perf.decode_tps),
         prefill_tps: f(perf.prefill_tps),
@@ -397,7 +398,9 @@ fn model_out<'a>(row: Row<'a>, gpus: &[GpuStats], sys: &SystemOut, now: Instant)
             decoded: r.decoded,
             ttft_s: r.ttft().and_then(|d| f(d.as_secs_f32())),
             duration_s: f(r.duration(now).as_secs_f32()),
-            avg_prefill_tps: f(r.avg_prefill_tps()),
+            avg_prefill_tps: (!r.prefill_unknown())
+                .then(|| r.avg_prefill_tps())
+                .and_then(f),
             avg_decode_tps: f(r.avg_decode_tps()),
             peak_decode_tps: f(r.peak_decode_tps),
         }),

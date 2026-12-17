@@ -7,6 +7,7 @@ mod config;
 mod dblog;
 mod demo;
 mod energy;
+mod engines;
 mod export;
 mod fade;
 mod gguf;
@@ -14,6 +15,7 @@ mod gpu;
 mod gpuinfo;
 mod headless;
 mod host;
+mod koboldcpp;
 mod landscape;
 mod layers;
 mod layers_view;
@@ -718,9 +720,73 @@ async fn poll_server(
             tokio::time::sleep(sleep).await;
         }
     }
-    if matches!(model.engine.as_str(), "vllm" | "ninfer" | "tabbyapi") {
+    if model.engine == "koboldcpp" {
+        // KoboldCpp answers /slots with 501. `/api/extra/perf` says whether a
+        // request runs and, once it ends, what it read and wrote and how
+        // long each phase took; the Strata adapter reads that shape.
+        let launch = model_detect::kobold_launch(&model);
+        let mut tracker = koboldcpp::Tracker::default();
+        let mut adapter = strata::StrataAdapter::default();
+        let mut ctx = model.ctx_max.unwrap_or(0);
+        let mut asked_ctx = false;
+        let mut misses = 0u32;
+        loop {
+            if !asked_ctx {
+                asked_ctx = true;
+                if let Some(c) = koboldcpp::poll_context(&model.host, port, &auth).await {
+                    ctx = c;
+                }
+            }
+            if let Some(p) = koboldcpp::poll_perf(&model.host, port, &auth).await {
+                misses = 0;
+                let (m, spec) = tracker.observe(&p, ctx, &launch);
+                let mut stats = adapter.observe(&m);
+                // Nothing is counted until the request ends, and the reused
+                // prefix never is.
+                stats.phase_unknown = true;
+                stats.cache_unknown = true;
+                let _ = live_tx.try_send((pid, stats));
+                if let Some(sp) = spec {
+                    let _ = spec_tx.try_send((pid, sp));
+                }
+            } else {
+                misses = misses.saturating_add(1);
+                if misses == 3 {
+                    let denied =
+                        observe::auth_refusal(&model.host, port, &auth, "/api/extra/perf").await;
+                    let stats = LiveStats {
+                        ctx_max: ctx,
+                        auth_denied: denied,
+                        ..Default::default()
+                    };
+                    let _ = live_tx.try_send((pid, stats));
+                }
+            }
+            let sleep = if misses >= 3 {
+                poll.max(Duration::from_secs(2))
+            } else {
+                poll
+            };
+            tokio::time::sleep(sleep).await;
+        }
+    }
+    if model.engine == "mlx_lm" {
+        // MLX-LM's server keeps no counters: the context limit is all there
+        // is to send, and the throughput panel says why it stays empty.
+        loop {
+            let stats = LiveStats {
+                ctx_max: model.ctx_max.unwrap_or(0),
+                ..Default::default()
+            };
+            let _ = live_tx.try_send((pid, stats));
+            tokio::time::sleep(poll.max(Duration::from_secs(2))).await;
+        }
+    }
+    let dialect = vllm::dialect_for(&model.engine);
+    if dialect.is_some() || matches!(model.engine.as_str(), "ninfer" | "tabbyapi") {
         // vLLM has no /slots or /experts endpoints; its /metrics counters
-        // drive the live stats and the MTP panel. The 'r' rescan drops
+        // drive the live stats and the MTP panel, as they do for the servers
+        // that speak them in their own dialect. The 'r' rescan drops
         // dead processes (same policy as the llama.cpp path); until then a
         // failing scrape — dead port, or the cross-wiring guard rejecting
         // another model's counters — decays the slot to idle and backs
@@ -735,8 +801,10 @@ async fn poll_server(
                 ninfer::poll(&model.host, port, &model.name, &others, &auth).await
             } else if model.engine == "tabbyapi" {
                 tabby::poll(&model.host, port, &auth).await
+            } else if let Some(d) = dialect {
+                vllm::poll_dialect(&model.host, port, d, &model.name, &others, &auth).await
             } else {
-                vllm::poll_vllm(&model.host, port, &model.name, &others, &auth).await
+                None
             };
             if let Some(c) = counters {
                 misses = 0;
@@ -745,6 +813,15 @@ async fn poll_server(
                     ctx_max = c.max_context;
                 }
                 stats.ctx_max = ctx_max;
+                if let Some(d) = dialect {
+                    // TGI counts a prompt when it validates the request: the
+                    // count's arrival is no prefill rate.
+                    if d.prompt_at_admission {
+                        stats.prefill_tps = Some(0.0);
+                    }
+                    stats.phase_unknown = d.tokens_at_completion;
+                    stats.cache_unknown |= !d.reports_cache;
+                }
                 let _ = live_tx.try_send((model.key(), stats));
                 if let Some(m) = spec {
                     let _ = spec_tx.try_send((model.key(), m));
@@ -752,7 +829,8 @@ async fn poll_server(
             } else {
                 misses = misses.saturating_add(1);
                 if misses == 3 {
-                    let denied = observe::auth_refusal(&model.host, port, &auth, "/metrics").await;
+                    let path = dialect.map_or("/metrics", |d| d.path);
+                    let denied = observe::auth_refusal(&model.host, port, &auth, path).await;
                     let stats = LiveStats {
                         ctx_max,
                         auth_denied: denied,
@@ -3113,6 +3191,146 @@ mod tests {
             }
         });
         (port, shutdown_tx)
+    }
+
+    /// A server that answers each path in `routes` with its body (200) and
+    /// anything else with 404.
+    async fn spawn_route_server(
+        routes: &'static [(&'static str, &'static str)],
+    ) -> (u16, tokio::sync::oneshot::Sender<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    res = listener.accept() => {
+                        let Ok((mut stream, _)) = res else { break };
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 2048];
+                            let Ok(n) = stream.read(&mut buf).await else { return };
+                            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                            let path = req.split_whitespace().nth(1).unwrap_or("");
+                            let (code, body) = routes
+                                .iter()
+                                .find(|(p, _)| *p == path)
+                                .map_or(("404 Not Found", "not found"), |(_, b)| ("200 OK", *b));
+                            let resp = format!(
+                                "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        });
+                    }
+                }
+            }
+        });
+        (port, shutdown_tx)
+    }
+
+    async fn probe(routes: &'static [(&'static str, &'static str)]) -> model_detect::DetectedModel {
+        let (port, _shutdown) = spawn_route_server(routes).await;
+        model_detect::probe_endpoint("127.0.0.1", port, "", &HttpAuth::default())
+            .await
+            .expect("the server is recognised")
+    }
+
+    #[tokio::test]
+    async fn discover_names_koboldcpp_and_reads_its_perf() {
+        const PERF: &str = r#"{"last_process": 0.5, "last_eval": 25.0, "last_token_count": 200, "last_input_count": 1000, "total_gens": 3, "queue": 0, "idle": 1}"#;
+        let routes: &'static [(&'static str, &'static str)] = &[
+            (
+                "/v1/models",
+                r#"{"object":"list","data":[{"id":"koboldcpp/Qwen3-8B-Q4_K_M","object":"model","created":1,"owned_by":"koboldcpp","root":"koboldcpp"}]}"#,
+            ),
+            ("/api/extra/true_max_context_length", r#"{"value": 16384}"#),
+            (
+                "/api/extra/version",
+                r#"{"result":"KoboldCpp","version":"1.126.2"}"#,
+            ),
+            ("/api/extra/perf", PERF),
+            ("/slots", r#"{"error":{"code":501}}"#),
+        ];
+        let (port, _shutdown) = spawn_route_server(routes).await;
+        let auth = HttpAuth::default();
+        let m = model_detect::probe_endpoint("127.0.0.1", port, "", &auth)
+            .await
+            .expect("the server");
+        assert_eq!(m.engine, "koboldcpp");
+        assert_eq!(m.name, "Qwen3-8B-Q4_K_M");
+        assert_eq!(m.ctx_max, Some(16384));
+        // `root: "koboldcpp"` is not a path to the weights.
+        assert!(m.path.is_none());
+        let perf = koboldcpp::poll_perf("127.0.0.1", port, &auth)
+            .await
+            .unwrap();
+        assert_eq!(perf.total_gens, 3);
+    }
+
+    #[tokio::test]
+    async fn discover_names_tgi_from_info_before_any_request() {
+        // A fresh TGI has recorded no request histograms, and its model list
+        // names the model, not the engine.
+        let m = probe(&[
+            ("/v1/models", r#"{"object":"list","data":[{"id":"meta-llama/Llama-3.1-8B-Instruct","object":"model","created":0,"owned_by":"meta-llama/Llama-3.1-8B-Instruct"}]}"#),
+            ("/metrics", "tgi_queue_size 0\ntgi_batch_current_size 0\n"),
+            ("/info", r#"{"model_id":"meta-llama/Llama-3.1-8B-Instruct","max_input_tokens":8191,"max_total_tokens":8192,"router":"text-generation-router","version":"3.3.6"}"#),
+        ])
+        .await;
+        assert_eq!(m.engine, "tgi");
+        assert_eq!(m.name, "meta-llama/Llama-3.1-8B-Instruct");
+        assert_eq!(m.ctx_max, Some(8192));
+    }
+
+    #[tokio::test]
+    async fn discover_names_engines_by_their_metrics_dialect() {
+        let m = probe(&[
+            ("/v1/models", r#"{"object":"list","data":[{"id":"Qwen/Qwen3-4B","object":"model","created":0,"owned_by":"local"}]}"#),
+            ("/metrics", "mistralrs_decode_tokens_processed_total 12\nmistralrs_sequences_running 0\n"),
+        ])
+        .await;
+        assert_eq!(m.engine, "mistralrs");
+        let m = probe(&[
+            ("/v1/models", r#"{"object":"list","data":[{"id":"internlm3","object":"model","created":0,"owned_by":"lmdeploy"}]}"#),
+            ("/metrics", "lmdeploy:generation_tokens_total{model_name=\"internlm3\",engine=\"0\"} 7.0\n"),
+        ])
+        .await;
+        assert_eq!(m.engine, "lmdeploy");
+        assert_eq!(m.name, "internlm3");
+        let m = probe(&[
+            ("/v1/models", r#"{"object":"list","data":[{"id":"q","object":"model","created":0,"owned_by":"sonar","max_model_len":32768}]}"#),
+            ("/metrics", "sonar:generation_tokens_total{model_name=\"q\"} 3.0\n"),
+        ])
+        .await;
+        assert_eq!(m.engine, "sonar");
+        assert_eq!(m.ctx_max, Some(32768));
+        // TensorRT-LLM's `/metrics` is JSON; its model list names it.
+        let m = probe(&[
+            ("/v1/models", r#"{"object":"list","data":[{"id":"nvidia/Llama-3.1-8B","object":"model","created":0,"owned_by":"tensorrt_llm"}]}"#),
+            ("/metrics", "[]"),
+        ])
+        .await;
+        assert_eq!(m.engine, "trtllm");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_owner_is_not_taken_for_an_engine() {
+        // LM Studio's list says `organization_owner`: not an engine name.
+        let m = probe(&[(
+            "/v1/models",
+            r#"{"object":"list","data":[{"id":"qwen3-8b","object":"model","owned_by":"organization_owner"}]}"#,
+        )])
+        .await;
+        assert_eq!(m.engine, "openai");
+        // llama-server without `--metrics` calls itself `llamacpp`.
+        let m = probe(&[(
+            "/v1/models",
+            r#"{"object":"list","data":[{"id":"m.gguf","object":"model","owned_by":"llamacpp","meta":{"n_ctx":4096}}]}"#,
+        )])
+        .await;
+        assert_eq!(m.engine, "llama.cpp");
+        assert_eq!(m.ctx_max, Some(4096));
     }
 
     /// A server that picks the format of `/metrics` from `Accept` the way

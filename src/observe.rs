@@ -165,6 +165,12 @@ pub struct LiveStats {
     pub engine_label: Option<String>,
     /// Threads the engine says it computes on the CPU with (Maya `cpu_threads`).
     pub engine_threads: Option<u32>,
+    /// The server's token counters move only when a request ends (KoboldCpp,
+    /// TGI, TensorRT-LLM), so a request in flight is shown busy rather than
+    /// guessed into prefill, and its first token and prefill are timed only
+    /// by what the server reports. A property of the server: set on every
+    /// poll.
+    pub phase_unknown: bool,
 }
 
 /// Per-request decode count when `/slots` does not carry `n_decoded`.
@@ -492,6 +498,7 @@ pub fn parse_slots(body: &str) -> Option<LiveStats> {
         tiers: None,
         engine_label: None,
         engine_threads: None,
+        phase_unknown: false,
     })
 }
 
