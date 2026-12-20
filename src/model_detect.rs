@@ -1369,6 +1369,7 @@ fn is_tabby_main(cmdline: &str) -> bool {
 
 fn parse_cmdline(process_name: &str, cmdline: &str) -> ParsedCmd {
     let tokens: Vec<&str> = cmdline.split_whitespace().collect();
+    let interpreter = tokens.first().map(|t| is_interpreter(t)).unwrap_or(false);
     let mut parsed = ParsedCmd {
         engine: engine_from(process_name, cmdline),
         ..Default::default()
@@ -1405,13 +1406,18 @@ fn parse_cmdline(process_name: &str, cmdline: &str) -> ParsedCmd {
 
         match key {
             "--model" | "-m" | "--model-path" | "--native" => {
+                // An interpreter's `-m` runs a module, not a model; its
+                // value is still a token to skip past.
+                let is_model = !(t == "-m" && interpreter);
                 if let Some(v) = next() {
-                    let p = PathBuf::from(&v);
-                    parsed.name = p
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or(v.clone());
-                    parsed.path = Some(p);
+                    if is_model {
+                        let p = PathBuf::from(&v);
+                        parsed.name = p
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or(v.clone());
+                        parsed.path = Some(p);
+                    }
                     if inline.is_none() {
                         i += 1;
                     }
@@ -3149,6 +3155,25 @@ mod tests {
         assert_eq!(model.name, "qwen-test");
         assert_eq!(model.ctx_max, Some(8192));
         assert_eq!(model.port, Some(8080));
+    }
+
+    #[test]
+    fn an_interpreters_m_runs_a_module_not_a_model() {
+        // Strata/Basalt's Python front end: `python3 -m serve.server` —
+        // the module name is not a weights path, and leaving it there
+        // would block the server config's model from being applied.
+        let cmd =
+            "python3 -m serve.server --engine-bin /opt/basalt/bin/basalt --config /srv/nemo.json";
+        let parsed = super::parse_cmdline("python3", cmd);
+        assert_eq!(parsed.engine, "basalt");
+        assert_eq!(parsed.path, None);
+        // The process-name fallback stands; the server config's alias
+        // replaces it once apply_strata_config reads the file.
+        assert_eq!(parsed.name, "python3");
+        // A non-interpreter's `-m` is still the model flag (llama-server).
+        let cmd = "llama-server -m /srv/models/m.gguf --port 8080";
+        let parsed = super::parse_cmdline("llama-server", cmd);
+        assert_eq!(parsed.path, Some(PathBuf::from("/srv/models/m.gguf")));
     }
 
     #[test]
