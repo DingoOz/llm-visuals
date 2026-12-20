@@ -2582,14 +2582,37 @@ fn vllm_declared_gb(model: &DetectedModel, system_ram_mb: u64) -> Option<f32> {
     }
 }
 
+/// Strata/Basalt's native pack: one file that is the weights. When the
+/// server reports no occupancy of its own — Basalt on a unified GB10
+/// cannot read per-card memory, so its `vram_parts` stays null — the
+/// pack's on-disk size is the weights floor, the same file-size estimate
+/// the bar already uses for a safetensors directory. A pack split into
+/// parts would understate: only part 1's file is named.
+fn native_pack_gb(model: &DetectedModel) -> Option<f32> {
+    if !matches!(model.engine.as_str(), "strata" | "basalt") {
+        return None;
+    }
+    let path = model.path.as_deref()?;
+    if !matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("strata") | Some("basalt")
+    ) {
+        return None;
+    }
+    let bytes = std::fs::metadata(path).ok().filter(|m| m.is_file())?.len();
+    Some(bytes as f32 / 1024f32.powi(3))
+}
+
 /// Occupancy for the unified-memory bar, summed over the models: what each
 /// server reports through `/v1/loads`, or failing that what a vLLM server
-/// declares. A model with neither adds nothing, and `None` when none has
-/// either: a llama.cpp-only box keeps showing zeros.
+/// declares, or failing that what a Strata/Basalt pack's file size
+/// estimates. A model with none of those adds nothing, and `None` when
+/// none has any: a llama.cpp-only box keeps showing zeros.
 fn unified_occupancy_gb(slots: &[ModelSlot], system_ram_mb: u64) -> Option<f32> {
     slots.iter().fold(None, |acc, s| {
         server_reported_gb(std::iter::once(&s.live))
             .or_else(|| vllm_declared_gb(&s.model, system_ram_mb))
+            .or_else(|| native_pack_gb(&s.model))
             .map(|part| acc.unwrap_or(0.0) + part)
             .or(acc)
     })
@@ -2934,6 +2957,61 @@ mod tests {
         assert!((gb - 92.863).abs() < 1e-3);
         let gb = unified_occupancy_gb(&[a, sglang, blind], RAM).unwrap();
         assert!((gb - (92.863 + shards + 16.0)).abs() < 1e-3);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn unified_occupancy_falls_back_to_a_native_pack_size() {
+        let root =
+            std::env::temp_dir().join(format!("llm-visuals-test-pack-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let pack = root.join("M-5-Nano-MXFP4.basalt");
+        std::fs::write(&pack, vec![0u8; 8 << 20]).unwrap();
+
+        let slot = |engine: &str, path: Option<PathBuf>| {
+            ModelSlot::new(DetectedModel {
+                name: "m".into(),
+                path,
+                pid: 1,
+                process_name: "basalt".into(),
+                engine: engine.into(),
+                gpu_indices: vec![0],
+                mem_used_mb: 0,
+                host: "127.0.0.1".into(),
+                port: Some(11500),
+                ctx_max: None,
+                spec_type: None,
+                n_gpu_layers: None,
+                tensor_split: vec![],
+                cmdline: "basalt --serve --model /m/M-5-Nano-MXFP4.basalt".into(),
+                gguf: None,
+                tensors: None,
+                offload: None,
+                vision: None,
+                api_key: None,
+            })
+        };
+        const RAM: u64 = 124_518; // MiB, the GB10's whole 121.6 GiB pool
+        let pack_gb = 8.0 / 1024.0;
+
+        // Basalt on a unified part reports no vram_parts: the pack's
+        // on-disk size stands in as the weights floor.
+        let b = slot("basalt", Some(pack.clone()));
+        let gb = unified_occupancy_gb(std::slice::from_ref(&b), RAM).unwrap();
+        assert!((gb - pack_gb).abs() < 1e-4);
+
+        // A server-reported split still outranks the estimate.
+        let mut reported = slot("basalt", Some(pack.clone()));
+        reported.live.weight_gb = Some(1.5);
+        let gb = unified_occupancy_gb(std::slice::from_ref(&reported), RAM).unwrap();
+        assert!((gb - 1.5).abs() < 1e-4);
+
+        // Another engine's file, or no pack at all, adds nothing.
+        let v = slot("vllm", Some(pack.clone()));
+        assert!(unified_occupancy_gb(std::slice::from_ref(&v), RAM).is_none());
+        let bare = slot("basalt", None);
+        assert!(unified_occupancy_gb(std::slice::from_ref(&bare), RAM).is_none());
 
         std::fs::remove_dir_all(&root).ok();
     }
