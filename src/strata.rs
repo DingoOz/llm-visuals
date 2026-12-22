@@ -83,7 +83,8 @@ pub struct StrataMetrics {
     pub max_context: usize,
     /// `idle`, `unloaded`, `reading` (prefill) or `generating`.
     pub state: String,
-    /// Batch slots (`live.parallel`); 0 when the engine runs one sequence.
+    /// Batch slots (`live.parallel`; Basalt: `live.slots.total`); 0 when the
+    /// engine runs one sequence.
     pub parallel: usize,
     /// Requests in flight together (`live.running`, batching engines only).
     pub running: usize,
@@ -354,8 +355,15 @@ pub fn parse_metrics(body: &str) -> Option<StrataMetrics> {
             .or_else(|| usize_at(engine, "context"))
             .unwrap_or(0),
         state,
-        parallel: usize_at(live, "parallel").unwrap_or(0),
-        running: usize_at(live, "running").unwrap_or(0),
+        // Basalt dropped `parallel` for continuous batching and reports its
+        // batch as `live.slots {total, active}`; the flat keys stay first so
+        // Strata and Maya documents parse exactly as before.
+        parallel: usize_at(live, "parallel")
+            .or_else(|| usize_at(live.get("slots")?, "total"))
+            .unwrap_or(0),
+        running: usize_at(live, "running")
+            .or_else(|| usize_at(live.get("slots")?, "active"))
+            .unwrap_or(0),
         queued: usize_at(live, "queued").unwrap_or(0),
         prompt_tokens: usize_at(live, "prompt_tokens").unwrap_or(0),
         prompt_read: usize_at(live, "prompt_read"),
@@ -373,7 +381,10 @@ pub fn parse_metrics(body: &str) -> Option<StrataMetrics> {
             .and_then(|m| m.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string),
-        tiers: v.get("tiers").and_then(parse_tiers),
+        tiers: v
+            .get("tiers")
+            .and_then(parse_tiers)
+            .or_else(|| if basalt { parse_basalt_experts_map(&v) } else { None }),
         vram: v
             .get("gpu_map")
             .and_then(parse_gpu_map)
@@ -393,6 +404,41 @@ pub fn parse_metrics(body: &str) -> Option<StrataMetrics> {
             0
         },
         basalt_requests,
+    })
+}
+
+/// Basalt's `experts_map`: where each (layer, expert) cell's lookups were
+/// served from in the last window. `tier[i]` is the cell's home: 0 the main
+/// card's VRAM, 1 a peer card, 2 system RAM, 3 a file; `routed[i]` is the
+/// cell's share of the lookups. Only the VRAM share maps onto Maya's
+/// `tiers.now.vram_hit` — the other fields are per-token counts Basalt does
+/// not report. A dense model reports `kind: "weights"` (layer weight bytes),
+/// which is no expert routing and gets no tiers.
+fn parse_basalt_experts_map(v: &Value) -> Option<ExpertTiers> {
+    let map = v.get("experts_map")?;
+    if map.get("kind")?.as_str()? != "experts" {
+        return None;
+    }
+    let (tier, routed) = (map.get("tier")?.as_array()?, map.get("routed")?.as_array()?);
+    if tier.is_empty() || tier.len() != routed.len() {
+        return None;
+    }
+    let mut vram = 0.0f64;
+    let mut total = 0.0f64;
+    for (home, rate) in tier.iter().zip(routed) {
+        let Some(rate) = rate.as_f64().filter(|r| r.is_finite() && *r >= 0.0) else {
+            continue;
+        };
+        total += rate;
+        if home.as_u64() == Some(0) {
+            vram += rate;
+        }
+    }
+    // Nothing routed yet (idle): no share to report, the panel stays as it
+    // was rather than claiming a hit rate the engine has not measured.
+    (total > 0.0).then(|| ExpertTiers {
+        vram_hit: Some((vram / total) as f32),
+        ..Default::default()
     })
 }
 
@@ -594,6 +640,10 @@ pub struct StrataAdapter {
     previous: Option<StrataMetrics>,
     /// Basalt's draft counts, added up here (see [`StrataMetrics::basalt_requests`]).
     basalt_spec: Option<SpecMetrics>,
+    /// Basalt's last reading of its `experts_map`: the routed counts decay
+    /// to zero between requests, and the panel should not flip back to
+    /// "dense" while the same model is served. A model swap ends the hold.
+    basalt_tiers: Option<ExpertTiers>,
     /// The request in flight has had the engine's live prefill rate on the
     /// meter, so its closing sample has nothing new to show there.
     live_rate_shown: bool,
@@ -634,6 +684,19 @@ impl StrataAdapter {
             }
         }
         if m.basalt {
+            // Basalt's routed counts decay to zero between requests: hold
+            // the last reading while the same model is served, so the panel
+            // keeps telling where the experts were found. A model swap (new
+            // name in `engine.model`) ends the hold.
+            let same_model = self
+                .previous
+                .as_ref()
+                .is_none_or(|p| p.model == m.model);
+            match &m.tiers {
+                Some(t) => self.basalt_tiers = Some(t.clone()),
+                None if same_model => stats.tiers = self.basalt_tiers.clone(),
+                _ => {}
+            }
             // The requests that finished since the last poll are the newest
             // entries of the list; the first poll counts all it lists.
             let done = match &self.previous {
@@ -1035,7 +1098,8 @@ mod tests {
         .unwrap();
         assert!(h.basalt && !h.maya);
         let body = r#"{"engine":{"model":"ink","max_context":262144,"spec":8,"mtp_max":0},
-            "live":{"state":"generating","prompt_tokens":1000,"generated":40,"prefill_tok_s_mean":2000.0},
+            "live":{"state":"generating","prompt_tokens":1000,"generated":40,"prefill_tok_s_mean":2000.0,
+                    "slots":{"total":32,"active":3,"queue_depth":0}},
             "requests":[{"prompt_tokens":900,"reused":800,"output_tokens":100,"prompt_ms":50.0,
                           "decode_tok_s":200.0,"drafts_offered":80,"drafts_accepted":60},
                          {"prompt_tokens":500,"reused":0,"output_tokens":50,"prompt_ms":40.0,
@@ -1053,6 +1117,8 @@ mod tests {
         let s = live_stats(&m);
         assert_eq!(s.spec_types, "dspark");
         assert_eq!(s.spec_depth, 8);
+        // Basalt's `live.slots` feeds the batch view: 3 of 32 slots busy.
+        assert_eq!((s.n_slots, s.slots_busy), (32, 3));
         let mut a = StrataAdapter::default();
         a.observe(&m);
         let sp = a.basalt_spec().unwrap();
@@ -1070,6 +1136,64 @@ mod tests {
                 .unwrap()
                 .basalt
         );
+    }
+
+    #[test]
+    fn basalt_experts_map_maps_the_vram_home_share() {
+        // Basalt's experts_map (serve/engine/console.py's XMAP): one cell per
+        // (layer, expert) pair, home tier 0 VRAM / 2 RAM / 3 file, lookups
+        // per cell. The VRAM homes carry 2.0 of the 3.0 routed lookups.
+        let m = parse_metrics(
+            r#"{"engine":{"model":"q","max_context":262144},
+                "live":{"state":"generating"},
+                "models":[{"id":"q","owned_by":"basalt"}],
+                "experts_map":{"kind":"experts","total":8,"window_s":1,
+                               "tier":[0,0,2,3],"routed":[1.0,1.0,0.5,0.5]}}"#,
+        )
+        .unwrap();
+        let t = m.tiers.as_ref().unwrap();
+        assert!((t.vram_hit.unwrap() - 2.0 / 3.0).abs() < 1e-6);
+        assert_eq!((t.ram_fetch, t.disk, t.promo), (None, None, None));
+        // A dense model reports layer weight bytes: no expert routing.
+        let dense = parse_metrics(
+            r#"{"engine":{"model":"d"},"live":{"state":"idle"},
+                "models":[{"id":"d","owned_by":"basalt"}],
+                "experts_map":{"kind":"weights","total":1,"window_s":1,
+                               "tier":[0],"routed":[1.0]}}"#,
+        )
+        .unwrap();
+        assert!(dense.tiers.is_none());
+        // Idle: nothing routed yet, no share to report.
+        let idle = parse_metrics(
+            r#"{"engine":{"model":"q"},"live":{"state":"idle"},
+                "models":[{"id":"q","owned_by":"basalt"}],
+                "experts_map":{"kind":"experts","total":8,"window_s":1,
+                               "tier":[0,0],"routed":[0.0,0.0]}}"#,
+        )
+        .unwrap();
+        assert!(idle.tiers.is_none());
+    }
+
+    #[test]
+    fn basalt_holds_its_last_tiers_between_requests() {
+        let mut a = StrataAdapter::default();
+        let routed = r#"{"engine":{"model":"q"},"live":{"state":"generating"},
+            "models":[{"id":"q","owned_by":"basalt"}],
+            "experts_map":{"kind":"experts","total":4,"window_s":1,
+                           "tier":[0,2],"routed":[1.0,1.0]}}"#;
+        let s1 = a.observe(&parse_metrics(routed).unwrap());
+        assert!(s1.tiers.as_ref().unwrap().vram_hit.is_some());
+        // Idle: the routed counts decayed to zero; the last reading holds.
+        let idle = r#"{"engine":{"model":"q"},"live":{"state":"idle"},
+            "models":[{"id":"q","owned_by":"basalt"}],
+            "experts_map":{"kind":"experts","total":4,"window_s":1,
+                           "tier":[0,2],"routed":[0.0,0.0]}}"#;
+        let s2 = a.observe(&parse_metrics(idle).unwrap());
+        assert_eq!(s2.tiers, s1.tiers);
+        // A model swap ends the hold: the new model reports nothing yet.
+        let swapped = idle.replace(r#""model":"q""#, r#""model":"other""#);
+        let s3 = a.observe(&parse_metrics(&swapped).unwrap());
+        assert!(s3.tiers.is_none());
     }
 
     #[test]
