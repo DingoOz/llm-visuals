@@ -185,7 +185,15 @@ pub fn read_basalt_meta(path: &Path) -> Result<GgufInfo, String> {
     if version != 2 {
         return Err(format!("unsupported BASALTMF version {version}"));
     }
+    const MAX_BASALT_SECTIONS: u32 = 1024;
+    const MAX_BASALT_META_BYTES: u64 = 64 * 1024 * 1024;
+    let file_len = f.metadata().map_err(|e| e.to_string())?.len();
     let n_sections = u32::from_le_bytes(head[12..16].try_into().unwrap());
+    if n_sections > MAX_BASALT_SECTIONS {
+        return Err(format!(
+            "BASALTMF file has too many sections ({n_sections})"
+        ));
+    }
     // The section table follows the header: 128-byte entries of
     // (name[64], offset u64, size u64, sha256[32], reserved[16]).
     let mut meta: Option<(u64, u64)> = None;
@@ -203,6 +211,11 @@ pub fn read_basalt_meta(path: &Path) -> Result<GgufInfo, String> {
         }
     }
     let (off, size) = meta.ok_or("BASALTMF file has no meta section")?;
+    if size > MAX_BASALT_META_BYTES || off.checked_add(size).is_none_or(|end| end > file_len) {
+        return Err(format!(
+            "BASALTMF meta section out of bounds (off={off}, size={size})"
+        ));
+    }
     let mut buf = vec![0u8; size as usize];
     f.seek(SeekFrom::Start(off)).map_err(|e| e.to_string())?;
     f.read_exact(&mut buf).map_err(|e| e.to_string())?;
@@ -846,6 +859,40 @@ pub(crate) mod tests {
         let path = dir.join("x.basalt");
         std::fs::write(&path, b"NOTBASALTMF....").unwrap();
         assert!(read_basalt_meta(&path).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn basalt_pack_rejects_corrupt_header_bounds() {
+        let dir = std::env::temp_dir().join(format!("llmv-basalt3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Huge section count rejected before looping.
+        let path = dir.join("sections.basalt");
+        let mut b = Vec::new();
+        b.extend_from_slice(b"BASALTMF");
+        b.extend_from_slice(&2u32.to_le_bytes());
+        b.extend_from_slice(&u32::MAX.to_le_bytes());
+        b.extend_from_slice(&[0u8; 48]);
+        std::fs::write(&path, &b).unwrap();
+        assert!(read_basalt_meta(&path).is_err());
+
+        // Meta section size past EOF rejected before allocating.
+        let path2 = dir.join("size.basalt");
+        let mut b2 = Vec::new();
+        b2.extend_from_slice(b"BASALTMF");
+        b2.extend_from_slice(&2u32.to_le_bytes());
+        b2.extend_from_slice(&1u32.to_le_bytes());
+        b2.extend_from_slice(&[0u8; 48]);
+        let mut name = [0u8; 64];
+        name[..4].copy_from_slice(b"meta");
+        b2.extend_from_slice(&name);
+        b2.extend_from_slice(&192u64.to_le_bytes());
+        b2.extend_from_slice(&(128u64 << 20).to_le_bytes());
+        b2.extend_from_slice(&[0u8; 48]);
+        std::fs::write(&path2, &b2).unwrap();
+        assert!(read_basalt_meta(&path2).is_err());
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

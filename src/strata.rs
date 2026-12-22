@@ -381,10 +381,13 @@ pub fn parse_metrics(body: &str) -> Option<StrataMetrics> {
             .and_then(|m| m.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string),
-        tiers: v
-            .get("tiers")
-            .and_then(parse_tiers)
-            .or_else(|| if basalt { parse_basalt_experts_map(&v) } else { None }),
+        tiers: v.get("tiers").and_then(parse_tiers).or_else(|| {
+            if basalt {
+                parse_basalt_experts_map(&v)
+            } else {
+                None
+            }
+        }),
         vram: v
             .get("gpu_map")
             .and_then(parse_gpu_map)
@@ -688,14 +691,11 @@ impl StrataAdapter {
             // the last reading while the same model is served, so the panel
             // keeps telling where the experts were found. A model swap (new
             // name in `engine.model`) ends the hold.
-            let same_model = self
-                .previous
-                .as_ref()
-                .is_none_or(|p| p.model == m.model);
+            let same_model = self.previous.as_ref().is_none_or(|p| p.model == m.model);
             match &m.tiers {
                 Some(t) => self.basalt_tiers = Some(t.clone()),
                 None if same_model => stats.tiers = self.basalt_tiers.clone(),
-                _ => {}
+                None => self.basalt_tiers = None,
             }
             // The requests that finished since the last poll are the newest
             // entries of the list; the first poll counts all it lists.
@@ -1190,10 +1190,13 @@ mod tests {
                            "tier":[0,2],"routed":[0.0,0.0]}}"#;
         let s2 = a.observe(&parse_metrics(idle).unwrap());
         assert_eq!(s2.tiers, s1.tiers);
-        // A model swap ends the hold: the new model reports nothing yet.
+        // A model swap ends the hold: the new model reports nothing yet,
+        // and stays empty on subsequent idle polls.
         let swapped = idle.replace(r#""model":"q""#, r#""model":"other""#);
         let s3 = a.observe(&parse_metrics(&swapped).unwrap());
         assert!(s3.tiers.is_none());
+        let s4 = a.observe(&parse_metrics(&swapped).unwrap());
+        assert!(s4.tiers.is_none());
     }
 
     #[test]
