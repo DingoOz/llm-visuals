@@ -1,0 +1,80 @@
+{
+  "engine": {
+    "model": "nemochonk-ultra",
+    "max_context": 524288,
+    "images": 1,
+    "version": "ncx-serve-0",
+    "engine": "ncx-serve-0",
+    "arch": "nemochonk",
+    "backend": "cuda",
+    "gpus": 1,
+    "blocks": 44,
+    "vocab": 262144,
+    "chunk": 1024,
+    "vram_experts": "14336/14336",
+    "expert_slots": 14336,
+    "experts": 14336,
+    "mtp": 1,
+    "prefix_cache": 1,
+    "drafting": "off",
+    "nemochonk": {
+      "gpus": 1,
+      "experts": {
+        "vram": 14336,
+        "total": 14336,
+        "vram_share": 1.0
+      },
+      "drafting": {
+        "on": true,
+        "acceptance": null,
+        "tokens_per_verify": null,
+        "drafts_accepted_total": 37,
+        "drafts_offered_total": 50,
+        "acceptance_total": 0.74
+      },
+      "images": true,
+      "last_request": {
+        "expert_hits": 0,
+        "expert_lookups": 0,
+        "expert_hit_rate": null,
+        "decode_tok_s": null,
+        "prefill_tok_s": null,
+        "spec_accept": null,
+        "tokens_per_verify": null
+      }
+    }
+  },
+  "live": {
+    "state": "idle",
+    "queued": 0,
+    "phase": null,
+    "prompt_tokens": null,
+    "prompt_read": null,
+    "prompt_total": null,
+    "generated": null,
+    "max_tokens": null,
+    "elapsed_s": null,
+    "tok_s": null,
+    "tok_s_mean": null,
+    "prefill_tok_s_mean": null,
+    "reused": null,
+    "tok_s_window_s": null
+  },
+  "requests": [],
+  "totals": {
+    "requests": 19,
+    "prompt_tokens": 1948666,
+    "reused": 1664203,
+    "output_tokens": 12606,
+    "prompt_ms": 262498.15,
+    "decode_ms": 165112.56,
+    "drafts_offered": 50,
+    "drafts_accepted": 37
+  },
+  "hardware": {
+    "gpus": [
+      {"index": 0, "name": "Tesla V100-SXM2-32GB"},
+      {"index": 1, "name": "Tesla V100-PCIE-32GB"}
+    ]
+  }
+}

@@ -3413,6 +3413,27 @@ mod tests {
         assert_eq!(m.ctx_max, Some(4096));
     }
 
+    #[tokio::test]
+    async fn discover_names_nemo_chonk_and_reads_its_shape() {
+        let routes: &'static [(&'static str, &'static str)] = &[
+            ("/v1/models", r#"{"object":"list","data":[]}"#),
+            (
+                "/metrics",
+                include_str!("../fixtures/nemochonk-metrics.json"),
+            ),
+            (
+                "/health",
+                r#"{"status":"ok","service":"strata","family":"nemochonk","model":"nemochonk-ultra","max_context":524288,"images":true}"#,
+            ),
+        ];
+        let m = probe(routes).await;
+        assert_eq!(m.engine, "nemochonk");
+        assert_eq!(m.name, "nemochonk-ultra");
+        assert_eq!(m.ctx_max, Some(524288));
+        assert_eq!(m.gpu_indices, vec![0, 1]);
+        assert!(m.vision.is_some());
+    }
+
     /// A server that picks the format of `/metrics` from `Accept` the way
     /// Strata 0.1.40.2+ does, and has no `owned_by` in `/v1/models`.
     async fn spawn_strata_server() -> (u16, tokio::sync::oneshot::Sender<()>) {

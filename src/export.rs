@@ -79,6 +79,8 @@ struct ModelOut<'a> {
     engine_threads: Option<u32>,
     engine_threads_source: Option<&'static str>,
     bandwidth: BandwidthOut,
+    /// NemoChonk-only facts; absent for every other engine.
+    nemo_chonk: Option<&'a crate::strata::NemoChonkMetrics>,
 }
 
 /// `system`: the machine's CPU and RAM. Set by `Exporter::set_system`.
@@ -421,6 +423,7 @@ fn model_out<'a>(row: Row<'a>, gpus: &[GpuStats], sys: &SystemOut, now: Instant)
                 .zip(threads)
                 .map(|(c, t)| c / f64::from(t.max(1)) * 100.0),
         ),
+        nemo_chonk: live.nemo_chonk.as_ref(),
     }
 }
 
@@ -1355,5 +1358,41 @@ mod tests {
         let v = model_json(&ex, &model, &perf, &live, &[]);
         assert_eq!(v["models"][0]["bandwidth"]["ram_source"], "estimated");
         assert_eq!(v["models"][0]["bandwidth"]["ram_gb_s"], 0.0);
+    }
+
+    #[test]
+    fn nemo_chonk_export_is_optional_and_preserves_facts() {
+        let ex = Exporter::open(None, None, Duration::ZERO, "demo").unwrap();
+        let model = crate::demo::demo_models(8192, 1).remove(0);
+        let perf = PerfTracker::new();
+        let mut live = LiveStats::default();
+        live.nemo_chonk = Some(crate::strata::NemoChonkMetrics {
+            gpu_indices: vec![0, 1],
+            gpu_count: Some(1),
+            experts: Some(crate::strata::NemoChonkExperts {
+                vram: Some(14336),
+                total: Some(14336),
+                vram_share: Some(1.0),
+            }),
+            drafting: Some(crate::strata::NemoChonkDrafting {
+                on: true,
+                drafts_offered_total: Some(50),
+                drafts_accepted_total: Some(37),
+                acceptance_total: Some(0.74),
+                ..Default::default()
+            }),
+            images: Some(true),
+            last_request: None,
+        });
+        let v = model_json(&ex, &model, &perf, &live, &[]);
+        let n = &v["models"][0]["nemo_chonk"];
+        assert_eq!(n["gpu_indices"], serde_json::json!([0, 1]));
+        assert_eq!(n["experts"]["vram"], 14336);
+        assert_eq!(n["drafting"]["drafts_offered_total"], 50);
+        assert_eq!(n["drafting"]["acceptance_total"], 0.74);
+        assert_eq!(n["images"], true);
+
+        let plain = model_json(&ex, &model, &perf, &LiveStats::default(), &[]);
+        assert!(plain["models"][0]["nemo_chonk"].is_null());
     }
 }

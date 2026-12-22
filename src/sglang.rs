@@ -398,6 +398,7 @@ impl SglangAdapter {
             auth_denied: None,
             ollama: None,
             tiers: None,
+            nemo_chonk: None,
             engine_label: None,
             engine_threads: None,
             phase_unknown: false,

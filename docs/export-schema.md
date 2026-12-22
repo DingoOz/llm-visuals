@@ -201,6 +201,21 @@ Top level:
 | `gpu_indices` | array of integer | GPUs the model runs on; empty if unknown. |
 | `current_request` | object or null | The request in progress: `prompt_tokens`, `cached_tokens`, `decoded`, `ttft_s`, `elapsed_s`. |
 | `last_request` | object or null | The last finished request: `prompt_tokens`, `cached_tokens`, `decoded`, `ttft_s`, `duration_s`, `avg_prefill_tps`, `avg_decode_tps`, `peak_decode_tps`. Same values as the `requests` table of `--log-db`. |
+| `nemo_chonk` | object or null | NemoChonk-only facts; `null` for every other engine. |
+
+### Per model: `nemo_chonk`
+
+Present only when the server identifies itself as NemoChonk. It does not
+replace Maya's per-token `tiers` routing data.
+
+| Field | Meaning |
+|-------|---------|
+| `gpu_indices` | Host GPU indices reported by `hardware.gpus[].index`. |
+| `gpu_count` | Card count reported by the engine, when present. |
+| `experts` | Resident expert counts: `vram`, `total`, and `vram_share`. These are residency figures, not per-token routing rates. |
+| `drafting` | DMTP5 `on`, current and cumulative acceptance, tokens per verify, and offered/accepted totals. Missing values are `null`. |
+| `images` | Whether the engine reports a loaded vision encoder. |
+| `last_request` | The engine's last-request expert hit counts/rate and decode/prefill/spec acceptance measurements, when supplied. |
 
 `decode_tps` and `prefill_tps` are live rates over a sliding window of about
 one second, so `decode_tps` ramps up over the first second of a request.

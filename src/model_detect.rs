@@ -250,6 +250,7 @@ fn detect_vision(m: &DetectedModel) -> Option<Vision> {
                 place: Place::Gpus(m.gpu_indices.clone()),
             })
         }
+        "nemochonk" => m.vision.clone(),
         _ => None,
     }
 }
@@ -1106,8 +1107,8 @@ pub fn detect_models() -> Vec<DetectedModel> {
     models.sort_by_key(|m| {
         let has_model = m.path.is_some() || m.gguf.is_some();
         let engine_rank = match m.engine.as_str() {
-            "llama.cpp" | "vllm" | "sglang" | "strata" | "maya" | "basalt" | "ninfer"
-            | "tensorfold" | "rapid_mlx" | "rustingstrata" | "splash" | "exllamav2"
+            "llama.cpp" | "vllm" | "sglang" | "strata" | "nemochonk" | "maya" | "basalt"
+            | "ninfer" | "tensorfold" | "rapid_mlx" | "rustingstrata" | "splash" | "exllamav2"
             | "tabbyapi" | "koboldcpp" | "sonar" | "aphrodite" | "lmdeploy" | "trtllm"
             | "mistralrs" | "tgi" | "mlx_lm" => 2,
             "ollama" => 0,
@@ -1173,6 +1174,9 @@ fn apply_strata_config(m: &mut DetectedModel) {
     if cfg.maya {
         m.engine = "maya".into();
     }
+    if cfg.nemo_chonk {
+        m.engine = "nemochonk".into();
+    }
     if m.path.is_none() {
         m.path = cfg
             .gguf
@@ -1182,6 +1186,22 @@ fn apply_strata_config(m: &mut DetectedModel) {
         m.ctx_max = cfg.max_context;
     }
     m.api_key = cfg.api_key;
+    if m.vision.is_none() {
+        if let Some(_path) = cfg.vision.clone() {
+            let place = match cfg.vision_device.as_deref() {
+                Some("cpu") => Place::Cpu,
+                Some("gpu") => Place::Gpu {
+                    device: None,
+                    gpu: None,
+                },
+                _ => Place::Unknown,
+            };
+            m.vision = Some(Vision {
+                loaded: Some(true),
+                place,
+            });
+        }
+    }
     // The engine's own GPU memory names its cards; the config is the
     // fallback when the driver lists no processes.
     if m.gpu_indices.is_empty() {
@@ -1529,7 +1549,12 @@ fn parse_cmdline(process_name: &str, cmdline: &str) -> ParsedCmd {
             }
             // RustingStrata's window flag (its default is 4096; the runtime
             // window arrives in `/props` and `/api/stats`).
-            "--ctx" if parsed.engine == "rustingstrata" => {
+            "--ctx"
+                if matches!(
+                    parsed.engine.as_str(),
+                    "rustingstrata" | "nemochonk" | "strata"
+                ) =>
+            {
                 if let Some(v) = next() {
                     parsed.ctx_max = v.parse().ok();
                     if inline.is_none() {
@@ -2567,6 +2592,7 @@ fn engine_from_owned_by(owned_by: &str) -> Option<&'static str> {
         "llamacpp" | "llama.cpp" => "llama.cpp",
         "library" | "ollama" => "ollama",
         "strata" => "strata",
+        "nemochonk" => "nemochonk",
         "maya" => "maya",
         "basalt" => "basalt",
         "splash" => "splash",
@@ -2605,6 +2631,7 @@ pub async fn probe_endpoint(
     let mut model_path: Option<PathBuf> = None;
     let mut ctx_max: Option<usize> = None;
     let mut engine = String::from("vllm");
+    let mut endpoint_gpus = Vec::new();
 
     let first_res = http_get(host, port, &models_path, auth).await;
     if matches!(
@@ -2707,14 +2734,26 @@ pub async fn probe_endpoint(
             crate::strata::parse_metrics(&body)
         };
         if let Some(m) = strata {
+            let nemo = m.nemo_chonk.clone();
             engine = if m.maya_version.is_some() {
                 "maya"
             } else if m.basalt {
                 "basalt"
+            } else if nemo.is_some() {
+                "nemochonk"
             } else {
                 "strata"
             }
             .to_string();
+            if let Some(n) = nemo {
+                endpoint_gpus = n.gpu_indices;
+                if n.images == Some(true) && vision.is_none() {
+                    vision = Some(Vision {
+                        loaded: Some(true),
+                        place: Place::Unknown,
+                    });
+                }
+            }
             if model_name.is_none() {
                 model_name = m.model;
             }
@@ -2815,14 +2854,24 @@ pub async fn probe_endpoint(
                 ctx_max = Some(h.max_context);
             }
         } else if let Some(h) = crate::strata::poll_health(host, port, auth).await {
+            let nemo = h.family.as_deref() == Some("nemochonk");
+            let images = h.images;
             engine = if h.maya {
                 "maya"
             } else if h.basalt {
                 "basalt"
+            } else if nemo {
+                "nemochonk"
             } else {
                 "strata"
             }
             .to_string();
+            if nemo && images == Some(true) && vision.is_none() {
+                vision = Some(Vision {
+                    loaded: Some(true),
+                    place: Place::Unknown,
+                });
+            }
             model_name = h.model;
             if ctx_max.is_none() {
                 ctx_max = (h.max_context > 0).then_some(h.max_context);
@@ -2916,7 +2965,7 @@ pub async fn probe_endpoint(
         }
     }
 
-    let gpu_indices = Vec::new();
+    let gpu_indices = endpoint_gpus;
 
     Some(DetectedModel {
         // Splash's model list says `OWNER/REPO`; its process scan names the
@@ -4091,5 +4140,20 @@ mod tests {
             "splash",
             "/Users/u/splash/build/splash serve-native /Users/u/splash/install/models/qwen38"
         ));
+    }
+}
+
+#[cfg(test)]
+mod nemo_chonk_cmdline_tests {
+    #[test]
+    fn native_nemo_cmdline_reads_model_and_context() {
+        let cmd = "/opt/strata/engine/strata-nemochonk --serve --model /models/NemoChonk-Ultra.strata --ctx 524288 --vision /models/NemoChonk-Vision.strata --vision-mode cpu";
+        let p = super::parse_cmdline("strata-nemochonk", cmd);
+        assert_eq!(p.engine, "nemochonk");
+        assert_eq!(p.ctx_max, Some(524288));
+        assert_eq!(
+            p.path,
+            Some(std::path::PathBuf::from("/models/NemoChonk-Ultra.strata"))
+        );
     }
 }
