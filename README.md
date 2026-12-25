@@ -1059,6 +1059,24 @@ when a request ends, so the gauge shows each finished request's acceptance
 (spread over its server-measured decode time) and holds it until the next. The VRAM weights/KV split is the usual
 file-size estimate, which does not fit Strata's RAM-resident experts.
 
+### NemoChonk
+
+NemoChonk is a Strata family, not a separate HTTP protocol. A server whose
+`--config` names a NemoChonk pack, or a native `strata-nemochonk --serve`
+process, is labelled `nemochonk` and uses the Strata poller. Terminal run
+configs are read for `--model` (or `--native`), `--ctx` (or
+`--max-context`), `gpu`, `nemochonk_vision` / `--vision`, and
+`nemochonk_vision_device` / `--vision-mode`; the existing API-key and file
+permission rules apply.
+
+`GET /metrics` is recognised by `engine.arch: "nemochonk"` or its
+`engine.nemochonk` object. The adapter reads the model, context, hardware GPU
+indices, resident experts, DMTP5 state and acceptance counters, vision state,
+and the last request's engine measurements. Existing Strata `live` and
+`totals` counters remain the source of the normal throughput and request
+panels. The optional `nemo_chonk` object in the JSON export carries the
+NemoChonk-specific facts; it is `null` for other engines.
+
 ### RustingStrata
 
 [RustingStrata](https://github.com/RustingStudio/RustingStrata) is a separate

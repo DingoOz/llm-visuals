@@ -161,6 +161,9 @@ pub struct LiveStats {
     /// Maya's expert tiers: where this model's tokens found their experts.
     /// `None` for other engines.
     pub tiers: Option<crate::strata::ExpertTiers>,
+    /// NemoChonk's resident experts, DMTP5 and vision facts. Kept separate
+    /// from Maya's per-token routing tiers.
+    pub nemo_chonk: Option<crate::strata::NemoChonkMetrics>,
     /// The engine's own display label for the model (Maya `model_label`).
     pub engine_label: Option<String>,
     /// Threads the engine says it computes on the CPU with (Maya `cpu_threads`).
@@ -496,6 +499,7 @@ pub fn parse_slots(body: &str) -> Option<LiveStats> {
         auth_denied: None,
         ollama: None,
         tiers: None,
+        nemo_chonk: None,
         engine_label: None,
         engine_threads: None,
         phase_unknown: false,

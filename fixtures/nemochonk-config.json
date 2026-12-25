@@ -1,0 +1,25 @@
+{
+  "exe": "component:strata-nemochonk",
+  "args": [
+    "--model",
+    "/models/NemoChonk-Nano-95B-A7B-Ultra.strata",
+    "--ctx",
+    "524288",
+    "--vision",
+    "/models/NemoChonk-Nano-95B-A7B-Vision.strata",
+    "--vision-mode",
+    "cpu",
+    "--dmtp5",
+    "/models/NemoChonk-Nano-95B-A7B-DMTP5.strata",
+    "--peer-device",
+    "1"
+  ],
+  "model_name": "nemochonk-ultra",
+  "arch": "nemochonk",
+  "family": "nemochonk",
+  "gpu": [0, 1],
+  "nemochonk_vision": "/models/NemoChonk-Nano-95B-A7B-Vision.strata",
+  "nemochonk_dmtp5": "/models/NemoChonk-Nano-95B-A7B-DMTP5.strata",
+  "nemochonk_vision_device": "cpu",
+  "api_key": "test-secret"
+}

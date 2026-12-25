@@ -37,6 +37,7 @@
 //! is `hardware.gpus[].vram_parts`. Its config is a v2 file (`models[]`).
 
 use crate::observe::{http_get, http_get_json, ClosingRequest, HttpAuth, LiveStats, SpecMetrics};
+use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -74,6 +75,47 @@ impl StrataRequest {
             cached_unknown: false,
         }
     }
+}
+
+/// NemoChonk's engine-specific facts, kept separate from Maya's routing
+/// tiers: these describe resident experts and the DMTP5 drafter, not per-token
+/// routing. The optional export includes them without changing that meaning.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct NemoChonkMetrics {
+    pub gpu_indices: Vec<u32>,
+    pub gpu_count: Option<usize>,
+    pub experts: Option<NemoChonkExperts>,
+    pub drafting: Option<NemoChonkDrafting>,
+    pub images: Option<bool>,
+    pub last_request: Option<NemoChonkRequest>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct NemoChonkExperts {
+    pub vram: Option<usize>,
+    pub total: Option<usize>,
+    pub vram_share: Option<f32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct NemoChonkDrafting {
+    pub on: bool,
+    pub acceptance: Option<f32>,
+    pub tokens_per_verify: Option<f32>,
+    pub drafts_accepted_total: Option<u64>,
+    pub drafts_offered_total: Option<u64>,
+    pub acceptance_total: Option<f32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct NemoChonkRequest {
+    pub expert_hits: Option<usize>,
+    pub expert_lookups: Option<usize>,
+    pub expert_hit_rate: Option<f32>,
+    pub decode_tok_s: Option<f32>,
+    pub prefill_tok_s: Option<f32>,
+    pub spec_accept: Option<f32>,
+    pub tokens_per_verify: Option<f32>,
 }
 
 /// One `GET /metrics` document.
@@ -125,6 +167,8 @@ pub struct StrataMetrics {
     /// newest first. Its totals carry none, so [`StrataAdapter`] adds up the
     /// requests that finish between two polls into running totals.
     pub basalt_requests: Vec<BasaltDrafts>,
+    /// NemoChonk's resident-expert, DMTP5 and vision facts, when present.
+    pub nemo_chonk: Option<NemoChonkMetrics>,
 }
 
 /// One finished Basalt request's drafts (`requests[]`).
@@ -261,12 +305,116 @@ impl StrataMetrics {
     }
 }
 
+fn boolish_at(v: &Value, k: &str) -> Option<bool> {
+    match v.get(k)? {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => Some(n.as_i64().unwrap_or(0) != 0),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" => Some(true),
+            "0" | "false" | "off" | "no" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn f32_at(v: &Value, k: &str) -> Option<f32> {
+    f64_at(v, k).map(|x| x as f32).filter(|x| x.is_finite())
+}
+
+fn parse_nemo_experts(v: &Value) -> NemoChonkExperts {
+    NemoChonkExperts {
+        vram: usize_at(v, "vram"),
+        total: usize_at(v, "total"),
+        vram_share: f32_at(v, "vram_share"),
+    }
+}
+
+fn parse_nemo_drafting(v: &Value) -> NemoChonkDrafting {
+    NemoChonkDrafting {
+        on: boolish_at(v, "on").unwrap_or(false),
+        acceptance: f32_at(v, "acceptance"),
+        tokens_per_verify: f32_at(v, "tokens_per_verify"),
+        drafts_accepted_total: usize_at(v, "drafts_accepted_total").map(|n| n as u64),
+        drafts_offered_total: usize_at(v, "drafts_offered_total").map(|n| n as u64),
+        acceptance_total: f32_at(v, "acceptance_total"),
+    }
+}
+
+fn parse_nemo_request(v: &Value) -> NemoChonkRequest {
+    NemoChonkRequest {
+        expert_hits: usize_at(v, "expert_hits"),
+        expert_lookups: usize_at(v, "expert_lookups"),
+        expert_hit_rate: f32_at(v, "expert_hit_rate"),
+        decode_tok_s: f32_at(v, "decode_tok_s"),
+        prefill_tok_s: f32_at(v, "prefill_tok_s"),
+        spec_accept: f32_at(v, "spec_accept"),
+        tokens_per_verify: f32_at(v, "tokens_per_verify"),
+    }
+}
+
+fn parse_nemo_chonk(engine: &Value, hardware: Option<&Value>) -> Option<NemoChonkMetrics> {
+    let nested = engine.get("nemochonk").filter(|n| n.is_object());
+    if !engine
+        .get("arch")
+        .and_then(|a| a.as_str())
+        .is_some_and(|a| a.eq_ignore_ascii_case("nemochonk"))
+        && nested.is_none()
+    {
+        return None;
+    }
+    let empty = Value::Object(serde_json::Map::new());
+    let n = nested.unwrap_or(&empty);
+    let gpu_indices = hardware
+        .and_then(|h| h.get("gpus"))
+        .and_then(|g| g.as_array())
+        .map(|cards| {
+            cards
+                .iter()
+                .filter_map(|card| usize_at(card, "index").map(|i| i as u32))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(NemoChonkMetrics {
+        gpu_indices,
+        gpu_count: usize_at(engine, "gpus").or_else(|| usize_at(n, "gpus")),
+        experts: n
+            .get("experts")
+            .filter(|e| e.is_object())
+            .map(parse_nemo_experts),
+        drafting: n
+            .get("drafting")
+            .filter(|d| d.is_object())
+            .map(parse_nemo_drafting),
+        images: boolish_at(n, "images").or_else(|| boolish_at(engine, "images")),
+        last_request: n
+            .get("last_request")
+            .filter(|r| r.is_object())
+            .map(parse_nemo_request),
+    })
+}
+
+fn nemo_spec(n: &NemoChonkMetrics, output: u64, busy_ms: f64) -> Option<SpecMetrics> {
+    let d = n.drafting.as_ref()?;
+    let offered = d.drafts_offered_total?;
+    let accepted = d.drafts_accepted_total?;
+    Some(SpecMetrics {
+        draft_tokens: offered,
+        accepted,
+        verify_steps: output.saturating_sub(accepted),
+        n_decode: output,
+        tokens_predicted: output,
+        busy_secs: busy_ms / 1000.0,
+    })
+}
+
 /// Parse `/metrics`. `None` unless the body has Strata's `engine` and
 /// `live` objects, so other servers' `/metrics` never match.
 pub fn parse_metrics(body: &str) -> Option<StrataMetrics> {
     let v: Value = serde_json::from_str(body).ok()?;
     let engine = v.get("engine").filter(|e| e.is_object())?;
     let live = v.get("live").filter(|l| l.is_object())?;
+    let nemo_chonk = parse_nemo_chonk(engine, v.get("hardware"));
     let state = live.get("state")?.as_str()?.to_string();
     let last = v
         .get("requests")
@@ -312,7 +460,7 @@ pub fn parse_metrics(body: &str) -> Option<StrataMetrics> {
         .unwrap_or_default();
     let totals = v.get("totals");
     let total = |k: &str| totals.and_then(|t| usize_at(t, k)).map(|n| n as u64);
-    let spec = match (total("drafts_offered"), total("drafts_accepted")) {
+    let mut spec = match (total("drafts_offered"), total("drafts_accepted")) {
         (Some(offered), Some(accepted)) => {
             let output = total("output_tokens").unwrap_or(0);
             Some(SpecMetrics {
@@ -334,6 +482,15 @@ pub fn parse_metrics(body: &str) -> Option<StrataMetrics> {
         _ if !basalt => spec_from_requests(v.get("requests")),
         _ => None,
     };
+    if spec.is_none() {
+        spec = nemo_chonk.as_ref().and_then(|n| {
+            nemo_spec(
+                n,
+                total("output_tokens").unwrap_or(0),
+                totals.and_then(|t| f64_at(t, "decode_ms")).unwrap_or(0.0),
+            )
+        });
+    }
     let speculation = engine
         .get("speculation")
         .and_then(|s| s.as_array())
@@ -373,7 +530,9 @@ pub fn parse_metrics(body: &str) -> Option<StrataMetrics> {
         generated: usize_at(live, "generated").unwrap_or(0),
         requests_done: total("requests").unwrap_or(0),
         last,
-        mtp_max: usize_at(engine, "mtp_max").unwrap_or(0),
+        mtp_max: usize_at(engine, "mtp_max")
+            .or_else(|| nemo_chonk.as_ref().and_then(|_| usize_at(engine, "mtp")))
+            .unwrap_or(0),
         speculation,
         spec,
         maya_version: engine
@@ -407,6 +566,7 @@ pub fn parse_metrics(body: &str) -> Option<StrataMetrics> {
             0
         },
         basalt_requests,
+        nemo_chonk,
     })
 }
 
@@ -524,6 +684,9 @@ pub struct StrataHealth {
     pub maya: bool,
     /// Basalt's `/health` (`"service":"basalt"`).
     pub basalt: bool,
+    /// NemoChonk's family advertised by newer Strata front ends.
+    pub family: Option<String>,
+    pub images: Option<bool>,
 }
 
 /// Parse `/health`. `None` unless it is Strata's or Maya's: llama.cpp
@@ -549,6 +712,12 @@ pub fn parse_health(body: &str) -> Option<StrataHealth> {
             .filter(|s| !s.is_empty())
             .map(str::to_string),
         max_context: usize_at(&v, "max_context").unwrap_or(0),
+        family: v
+            .get("family")
+            .and_then(|f| f.as_str())
+            .filter(|f| !f.is_empty())
+            .map(str::to_string),
+        images: boolish_at(&v, "images"),
     })
 }
 
@@ -574,6 +743,12 @@ pub fn live_stats(m: &StrataMetrics) -> LiveStats {
     // to the idle one that closes it, and when an older batched request
     // finishes beside it.
     let id_task = (m.requests_done + m.in_flight() as u64) as i64;
+    let nemo_spec_type = m
+        .nemo_chonk
+        .as_ref()
+        .and_then(|n| n.drafting.as_ref())
+        .filter(|d| d.on)
+        .map(|_| "dmtp5".to_string());
     let mut s = LiveStats {
         ctx_max: m.max_context,
         processing: busy,
@@ -581,7 +756,7 @@ pub fn live_stats(m: &StrataMetrics) -> LiveStats {
         id_task,
         n_slots: m.parallel.max(1),
         slots_busy: m.in_flight(),
-        spec_types: m.speculation.clone().unwrap_or_else(|| {
+        spec_types: m.speculation.clone().or(nemo_spec_type).unwrap_or_else(|| {
             if m.mtp_max > 0 {
                 "mtp".into()
             } else if m.spec_max > 0 {
@@ -600,6 +775,7 @@ pub fn live_stats(m: &StrataMetrics) -> LiveStats {
             0.0
         }),
         tiers: m.tiers.clone(),
+        nemo_chonk: m.nemo_chonk.clone(),
         engine_label: m.label.clone(),
         engine_threads: m.cpu_threads,
         weight_gb: m.vram.map(|v| v.weights_gb),
@@ -726,7 +902,7 @@ impl StrataAdapter {
 
 /// Engine names served by this adapter.
 pub fn is_family(engine: &str) -> bool {
-    matches!(engine, "strata" | "maya" | "basalt")
+    matches!(engine, "strata" | "maya" | "basalt" | "nemochonk")
 }
 
 /// The base name of argv[0], lower-cased, without `.exe`.
@@ -775,13 +951,26 @@ pub fn server_engine(cmdline: &str) -> Option<&'static str> {
     {
         return None;
     }
+    let nemo_config = toks.iter().enumerate().any(|(i, t)| {
+        let path = t.strip_prefix("--config=").or_else(|| {
+            (*t == "--config")
+                .then(|| toks.get(i + 1).copied())
+                .flatten()
+        });
+        path.is_some_and(|p| p.to_ascii_lowercase().contains("nemochonk"))
+    });
     toks.iter().enumerate().find_map(|(i, t)| {
         let v = t.strip_prefix("--engine=").or_else(|| {
             (*t == "--engine")
                 .then(|| toks.get(i + 1).copied())
                 .flatten()
         })?;
-        ["strata", "maya"].into_iter().find(|e| *e == v)
+        let engine = ["strata", "maya"].into_iter().find(|e| *e == v)?;
+        if engine == "strata" && nemo_config {
+            Some("nemochonk")
+        } else {
+            Some(engine)
+        }
     })
 }
 
@@ -805,7 +994,9 @@ pub fn native_engine_name(process_name: &str, cmdline: &str) -> Option<&'static 
         return None;
     }
     let base = argv0_base(process_name, cmdline);
-    Some(if base == "maya" || base.starts_with("maya-") {
+    Some(if base.contains("nemochonk") {
+        "nemochonk"
+    } else if base == "maya" || base.starts_with("maya-") {
         "maya"
     } else if base == "basalt" || base.starts_with("basalt-") {
         "basalt"
@@ -903,6 +1094,10 @@ pub struct StrataConfig {
     pub pack: Option<PathBuf>,
     /// Maya's `gpu` list: the cards the engine was given.
     pub gpus: Vec<u32>,
+    /// NemoChonk's Terminal family and companion vision shard.
+    pub nemo_chonk: bool,
+    pub vision: Option<PathBuf>,
+    pub vision_device: Option<String>,
 }
 
 pub fn parse_config(body: &str) -> Option<StrataConfig> {
@@ -945,13 +1140,34 @@ pub fn parse_config(body: &str) -> Option<StrataConfig> {
             ..Default::default()
         });
     }
+    let family = v.get("family").and_then(|x| x.as_str());
+    let arch = v.get("arch").and_then(|x| x.as_str());
+    let exe = v.get("exe").and_then(|x| x.as_str());
+    let nemo_chonk = family == Some("nemochonk")
+        || arch == Some("nemochonk")
+        || exe.is_some_and(|e| e.to_ascii_lowercase().contains("nemochonk"));
+    let vision = v
+        .get("nemochonk_vision")
+        .and_then(|x| x.as_str())
+        .map(PathBuf::from)
+        .or_else(|| flag("--vision").map(PathBuf::from));
+    let vision_device = v
+        .get("nemochonk_vision_device")
+        .or_else(|| v.get("vision_device"))
+        .and_then(|x| x.as_str())
+        .map(str::to_string)
+        .or_else(|| flag("--vision-mode"));
     Some(StrataConfig {
         model_name: v
             .get("model_name")
             .and_then(|m| m.as_str())
             .map(str::to_string),
-        gguf: flag("--native").map(PathBuf::from),
-        max_context: flag("--max-context").and_then(|s| s.parse().ok()),
+        gguf: flag("--native")
+            .or_else(|| flag("--model"))
+            .map(PathBuf::from),
+        max_context: flag("--max-context")
+            .or_else(|| flag("--ctx"))
+            .and_then(|s| s.parse().ok()),
         api_key,
         maya: v
             .get("exe")
@@ -970,6 +1186,9 @@ pub fn parse_config(body: &str) -> Option<StrataConfig> {
             Some(Value::Number(n)) => n.as_u64().map(|x| x as u32).into_iter().collect(),
             _ => Vec::new(),
         },
+        nemo_chonk,
+        vision,
+        vision_device,
     })
 }
 
@@ -1996,5 +2215,78 @@ mod tests {
         let mut none = t;
         none.ram_fetch = None;
         assert_eq!(none.ram_stream_gb_s(), None);
+    }
+}
+
+#[cfg(test)]
+mod nemo_chonk_regression_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_config_reads_model_and_context() {
+        let cfg = parse_config(include_str!("../fixtures/nemochonk-config.json")).unwrap();
+        assert_eq!(cfg.model_name.as_deref(), Some("nemochonk-ultra"));
+        assert_eq!(cfg.max_context, Some(524288));
+        assert_eq!(
+            cfg.gguf,
+            Some(PathBuf::from("/models/NemoChonk-Nano-95B-A7B-Ultra.strata"))
+        );
+        assert!(cfg.nemo_chonk);
+        assert_eq!(cfg.gpus, vec![0, 1]);
+        assert_eq!(
+            cfg.vision,
+            Some(PathBuf::from(
+                "/models/NemoChonk-Nano-95B-A7B-Vision.strata"
+            ))
+        );
+        assert_eq!(cfg.vision_device.as_deref(), Some("cpu"));
+    }
+
+    #[test]
+    fn nemo_metrics_keep_drafting_depth_and_type() {
+        let m = parse_metrics(include_str!("../fixtures/nemochonk-metrics.json")).unwrap();
+        assert_eq!(m.model.as_deref(), Some("nemochonk-ultra"));
+        assert_eq!(m.max_context, 524288);
+        assert_eq!(m.mtp_max, 1);
+        let s = live_stats(&m);
+        assert_eq!(s.spec_depth, 1);
+        assert_eq!(s.spec_types, "dmtp5");
+        let n = m.nemo_chonk.as_ref().unwrap();
+        assert_eq!(n.gpu_indices, vec![0, 1]);
+        assert_eq!(n.gpu_count, Some(1));
+        assert_eq!(n.images, Some(true));
+        let experts = n.experts.as_ref().unwrap();
+        assert_eq!(experts.vram, Some(14336));
+        assert_eq!(experts.total, Some(14336));
+        assert_eq!(experts.vram_share, Some(1.0));
+        let drafting = n.drafting.as_ref().unwrap();
+        assert!(drafting.on);
+        assert_eq!(drafting.drafts_offered_total, Some(50));
+        assert_eq!(drafting.drafts_accepted_total, Some(37));
+        assert_eq!(drafting.acceptance_total, Some(0.74));
+        assert!(s.nemo_chonk.is_some());
+    }
+
+    #[test]
+    fn nemo_health_names_family_and_vision() {
+        let h = parse_health(
+            r#"{"status":"ok","service":"strata","family":"nemochonk","model":"nemochonk-ultra","max_context":524288,"images":true}"#,
+        )
+        .unwrap();
+        assert_eq!(h.family.as_deref(), Some("nemochonk"));
+        assert_eq!(h.images, Some(true));
+        assert_eq!(h.model.as_deref(), Some("nemochonk-ultra"));
+    }
+
+    #[test]
+    fn nemo_processes_are_named() {
+        let server = "python3.12 /opt/strata/serve/server.py --engine strata --config /opt/strata/install/strata-nemochonk-ultra.json --port 8090";
+        assert_eq!(server_engine(server), Some("nemochonk"));
+        let native = "/opt/strata/engine/strata-nemochonk --serve --model /models/NemoChonk-Ultra.strata --ctx 524288";
+        assert_eq!(
+            native_engine_name("strata-nemochonk", native),
+            Some("nemochonk")
+        );
+        assert!(is_family("nemochonk"));
     }
 }
