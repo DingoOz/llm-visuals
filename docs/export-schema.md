@@ -32,7 +32,8 @@ In headless mode:
   dashboard would show in its status line (identical messages are not
   repeated); the end. Nothing is logged per export.
 - Servers are looked for again every 5 seconds while none is attached, and
-  every 30 seconds after that. This replaces the `r` key. A server that
+  every 30 seconds after that, or at the interval `--rescan-every` gives.
+  This replaces the `r` key. A server that
   starts after llm-visuals is attached, and one that stops is detached.
 - `--log-db` keeps logging. Alerts are off.
 - SIGINT and SIGTERM end the program normally: the socket file is removed

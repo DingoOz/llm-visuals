@@ -184,6 +184,11 @@ pub struct Args {
     #[arg(long, default_value_t = 8)]
     pub max_models: usize,
 
+    /// Look for started and stopped servers every N seconds while the
+    /// dashboard is open (0 = only when `r` is pressed)
+    #[arg(long, value_name = "SECS", default_value_t = 0)]
+    pub rescan_every: u64,
+
     /// Only monitor these PIDs (comma-separated); default is every model found
     #[arg(long, default_value = "all")]
     pub pid: String,

@@ -1764,7 +1764,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        if headless && !args.demo && replay.is_none() {
+        // Not during `--bench`: a rescan restarts the pollers it measures with.
+        let scan_every = headless::scan_every(headless, args.rescan_every, slots.is_empty())
+            .filter(|_| !args.demo && !args.bench && replay.is_none());
+        if let Some(every) = scan_every {
             // Discovery runs on its own task and touches nothing; the pollers
             // and slots are rebuilt only when it finds a different set.
             if scan.as_ref().is_some_and(|h| h.is_finished()) {
@@ -1792,7 +1795,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     last_alive_check = Instant::now();
                     slots.iter().any(|s| headless::pid_gone(s.model.pid))
                 };
-                let every = Duration::from_secs(if slots.is_empty() { 5 } else { 30 });
                 if gone || last_scan.elapsed() >= every {
                     last_scan = Instant::now();
                     let (a, au) = (args.clone(), auth.clone());
@@ -1811,6 +1813,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             for h in pollers.drain(..) {
                 h.abort();
             }
+            // The list may come back in another order: stay on the same model.
+            let focused = slots.get(focus).map(|s| s.model.key());
             // Keep the counters of models that are still up.
             let (found, rescan_err) = match scanned.take() {
                 Some(done) => done,
@@ -1835,7 +1839,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             slots = kept;
             // What the models now on the cards preallocated is the new normal.
             alert_state.rebaseline_vram();
-            focus = focus.min(slots.len().saturating_sub(1));
+            focus = slots
+                .iter()
+                .position(|s| Some(s.model.key()) == focused)
+                .unwrap_or_else(|| focus.min(slots.len().saturating_sub(1)));
             slot_of = slots
                 .iter()
                 .enumerate()
