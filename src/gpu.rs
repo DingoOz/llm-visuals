@@ -201,11 +201,19 @@ pub fn peak_mem_bandwidth_gb_s(bus_width_bits: u32, mem_clock_max_mhz: u32) -> O
 /// One poll: the stats, or the reason no supported GPU backend produced data.
 pub type GpuSample = Result<Vec<GpuStats>, String>;
 
-/// Collects GPU stats every 200ms from whichever backend is detected:
+/// How often the cards are sampled for a given `--poll-ms`. Not faster than
+/// 200 ms, since some backends start a process per sample, and not slower than
+/// a second, which the alerts and the energy meter count on.
+pub fn gpu_interval(poll: Duration) -> Duration {
+    poll.clamp(Duration::from_millis(200), Duration::from_secs(1))
+}
+
+/// Collects GPU stats at `gpu_interval` from whichever backend is detected:
 /// in-process NVML or nvidia-smi (NVIDIA), xpu-smi (Intel), Linux amdgpu
 /// sysfs (AMD), or macmon / powermetrics (Apple Silicon).
 pub struct GpuMonitor {
-    interval: Duration,
+    /// The settings screen changes it while the monitor runs.
+    interval: tokio::sync::watch::Receiver<Duration>,
     backend: Arc<GpuBackend>,
 }
 
@@ -314,19 +322,20 @@ fn nvidia_csv(
 const XPU_QUERY: &str = "--query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu,utilization.memory,power.draw,power.limit,temperature.gpu,clocks.current.graphics,clocks.max.graphics,clocks.current.media,fan.speed,pcie.link.gen.current,pcie.link.width.current";
 
 impl GpuMonitor {
-    pub fn new(backend: Arc<GpuBackend>) -> Self {
-        Self {
-            interval: Duration::from_millis(200),
-            backend,
-        }
+    pub fn new(backend: Arc<GpuBackend>, interval: tokio::sync::watch::Receiver<Duration>) -> Self {
+        Self { interval, backend }
     }
 
     /// Run the monitor loop, sending updated stats to the channel.
     /// `filter` empty means all GPUs; otherwise only matching `index` values.
     pub async fn run(self, tx: tokio::sync::mpsc::Sender<GpuSample>, filter: Vec<usize>) {
-        let mut interval = time::interval(self.interval);
+        let mut interval = time::interval(*self.interval.borrow());
         loop {
             interval.tick().await;
+            let wanted = *self.interval.borrow();
+            if wanted != interval.period() {
+                interval = time::interval_at(time::Instant::now() + wanted, wanted);
+            }
             let backend = Arc::clone(&self.backend);
             let sample = match tokio::task::spawn_blocking(move || backend.collect()).await {
                 Ok(Ok(stats)) => Ok(filter_gpus(stats, &filter)),
@@ -2448,6 +2457,15 @@ mod tests {
         assert_eq!(gb_s(5120, 1215), 1555.0); // A100-SXM4-40GB
         assert_eq!(peak_mem_bandwidth_gb_s(0, 4004), None);
         assert_eq!(peak_mem_bandwidth_gb_s(256, 0), None);
+    }
+
+    #[test]
+    fn gpu_interval_follows_poll_ms_within_bounds() {
+        let ms = Duration::from_millis;
+        assert_eq!(gpu_interval(ms(200)), ms(200)); // the default
+        assert_eq!(gpu_interval(ms(50)), ms(200));
+        assert_eq!(gpu_interval(ms(500)), ms(500));
+        assert_eq!(gpu_interval(ms(5000)), ms(1000));
     }
 
     #[test]
