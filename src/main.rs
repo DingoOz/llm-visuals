@@ -1329,6 +1329,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     let gpu_filter = args.gpu_indices();
     let mut poll = Duration::from_millis(args.poll_ms.max(50));
+    let (gpu_every_tx, gpu_every_rx) = tokio::sync::watch::channel(gpu::gpu_interval(poll));
     let mut pollers: Vec<JoinHandle<()>> = Vec::new();
 
     let (gpu_backend, nvml_host, backend_name) = if args.demo {
@@ -1390,7 +1391,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let host_gpu_filter = gpu_filter.clone();
         let gpu_backend_poll = Arc::clone(gpu_backend.as_ref().unwrap());
         tokio::spawn(async move {
-            GpuMonitor::new(gpu_backend_poll)
+            GpuMonitor::new(gpu_backend_poll, gpu_every_rx)
                 .run(gpu_tx, gpu_filter)
                 .await;
         });
@@ -1621,6 +1622,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         alert_state.clear();
                                     }
                                     poll = Duration::from_millis(args.poll_ms.max(50));
+                                    let _ = gpu_every_tx.send(gpu::gpu_interval(poll));
                                     status = match saved {
                                         Some(Ok(path)) => {
                                             format!("settings saved to {}", path.display())

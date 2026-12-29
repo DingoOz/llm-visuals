@@ -1471,6 +1471,7 @@ server keeps no token counters, so the throughput panel says
 --nvidia-legacy DIR|off  side-by-side legacy NVIDIA driver kit (default: found
                      automatically when /dev/nvidia-legacy/nvidiactl exists)
 --poll-ms 200        sampling interval for the server and GPU telemetry
+                     (GPUs: never under 200 ms or over 1 s)
 --api-key-file PATH  bearer token file for inference-server HTTP requests
 --color auto|truecolor|256
 --theme defrag|neon|fire|ocean|monochrome|braille
