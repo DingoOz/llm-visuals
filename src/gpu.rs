@@ -465,10 +465,22 @@ const FAN_HOLD: Duration = Duration::from_secs(20);
 /// One instantaneous `fan1_input` read per xe card under `hwmon_root`,
 /// sorted by PCI BDF.
 fn xe_fan_rpm_raw(hwmon_root: &Path) -> Vec<u32> {
+    xe_hwmon_dirs(hwmon_root)
+        .iter()
+        .map(|dir| {
+            read_trimmed(dir.join("fan1_input"))
+                .and_then(|t| t.parse::<u32>().ok())
+                .unwrap_or(0)
+        })
+        .collect()
+}
+
+/// The hwmon directory of every xe card under `hwmon_root`, sorted by PCI BDF.
+fn xe_hwmon_dirs(hwmon_root: &Path) -> Vec<PathBuf> {
     let Ok(hwmons) = std::fs::read_dir(hwmon_root) else {
         return Vec::new();
     };
-    let mut cards: Vec<(String, u32)> = Vec::new(); // (BDF, rpm)
+    let mut cards: Vec<(String, PathBuf)> = Vec::new(); // (BDF, directory)
     for entry in hwmons.flatten() {
         let path = entry.path();
         if read_trimmed(path.join("name")).as_deref() != Some("xe") {
@@ -482,13 +494,84 @@ fn xe_fan_rpm_raw(hwmon_root: &Path) -> Vec<u32> {
         else {
             continue;
         };
-        let rpm = read_trimmed(path.join("fan1_input"))
-            .and_then(|t| t.parse::<u32>().ok())
-            .unwrap_or(0);
-        cards.push((bdf, rpm));
+        cards.push((bdf, path));
     }
     cards.sort();
-    cards.into_iter().map(|(_, rpm)| rpm).collect()
+    cards.into_iter().map(|(_, path)| path).collect()
+}
+
+/// The last energy reading of each card, and the power it gave.
+type XeEnergy = std::collections::HashMap<u32, (u64, Instant, f32)>;
+
+/// `fill_xe_sensors` on this machine's cards.
+fn with_xe_sensors(mut gpus: Vec<GpuStats>) -> Vec<GpuStats> {
+    static LAST: std::sync::Mutex<Option<XeEnergy>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    fill_xe_sensors(
+        &mut gpus,
+        Path::new("/sys/class/hwmon"),
+        last.get_or_insert_with(XeEnergy::new),
+        Instant::now(),
+    );
+    gpus
+}
+
+/// Power and temperature from the `xe` driver's hwmon entries, for the rows
+/// where xpu-smi has none. xpu-smi takes both from the card's telemetry file,
+/// which only root may open; to anyone else it answers N/A and 0.00, while
+/// hwmon is open to every user. What xpu-smi does report is never replaced.
+fn fill_xe_sensors(gpus: &mut [GpuStats], hwmon_root: &Path, last: &mut XeEnergy, now: Instant) {
+    let lacking = |g: &GpuStats| g.temperature.is_none() || g.power_watts <= 0.0;
+    if !gpus.iter().any(lacking) {
+        return;
+    }
+    let dirs = xe_hwmon_dirs(hwmon_root);
+    // As for the fans: a card missing from either list would shift the rest.
+    if dirs.len() != gpus.len() {
+        return;
+    }
+    for g in gpus.iter_mut().filter(|g| lacking(g)) {
+        let Some(dir) = dirs.get(g.index as usize) else {
+            continue;
+        };
+        if g.temperature.is_none() {
+            g.temperature = xe_channel(dir, "temp", "pkg").map(|milli| milli as f32 / 1000.0);
+        }
+        if g.power_watts <= 0.0 {
+            // The whole card, as in xpu-smi's power.draw and power.limit; the
+            // package alone would read low against that limit.
+            if let Some(uj) = xe_channel(dir, "energy", "card") {
+                g.power_watts = power_from_energy(last, g.index, uj, now);
+            }
+        }
+    }
+}
+
+/// `<kind>N_input` of the channel that the driver labels `label`.
+fn xe_channel(dir: &Path, kind: &str, label: &str) -> Option<u64> {
+    let n = (1..=4)
+        .find(|n| read_trimmed(dir.join(format!("{kind}{n}_label"))).as_deref() == Some(label))?;
+    read_trimmed(dir.join(format!("{kind}{n}_input")))?
+        .parse()
+        .ok()
+}
+
+/// Mean watts since the card's previous energy reading (µJ); 0 on the first
+/// one. Readings closer than 100 ms repeat the last value: the counter moves
+/// in steps, and a short interval would turn them into spikes.
+fn power_from_energy(last: &mut XeEnergy, index: u32, uj: u64, now: Instant) -> f32 {
+    let watts = match last.get(&index) {
+        Some(&(uj0, t0, watts)) => {
+            let dt = now.saturating_duration_since(t0);
+            if dt < Duration::from_millis(100) {
+                return watts;
+            }
+            uj.saturating_sub(uj0) as f32 / dt.as_micros() as f32
+        }
+        None => 0.0,
+    };
+    last.insert(index, (uj, now, watts));
+    watts
 }
 
 /// xpu-smi CSV in XPU_QUERY order. Current Intel drivers report an
@@ -575,7 +658,7 @@ impl GpuBackend {
         match self {
             Self::Nvml(session) => session.collect_stats(),
             Self::NvidiaSmi => GpuMonitor::collect_nvidia(),
-            Self::Xpu => GpuMonitor::collect_xpu(),
+            Self::Xpu => GpuMonitor::collect_xpu().map(with_xe_sensors),
             Self::Amd(devices) => collect_amd(devices),
             // `collect_apple` is macOS-only; off macOS it is a stub that
             // errors, so Linux/Windows never see the Apple code path.
@@ -2390,6 +2473,64 @@ mod tests {
             std::fs::write(h.join("fan1_input"), format!("{rpm}\n")).unwrap();
         }
         assert_eq!(xe_fan_rpm_raw(&dir.join("class")), vec![1500, 900]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn xe_sensors_fill_only_what_xpu_smi_lacks() {
+        let dir =
+            std::env::temp_dir().join(format!("llm-visuals-xe-power-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("class");
+        // hwmon numbering disagrees with BDF order, as it may on a real host.
+        for (hwmon, bdf, temp) in [
+            ("hwmon0", "0000:83:00.0", "41000"),
+            ("hwmon1", "0000:03:00.0", "62000"),
+        ] {
+            let h = root.join(hwmon);
+            let pci = dir.join("pci").join(bdf);
+            std::fs::create_dir_all(&h).unwrap();
+            std::fs::create_dir_all(&pci).unwrap();
+            std::os::unix::fs::symlink(&pci, h.join("device")).unwrap();
+            for (file, text) in [
+                ("name", "xe"),
+                ("temp2_label", "pkg"),
+                ("temp2_input", temp),
+                ("temp3_label", "vram"),
+                ("temp3_input", "74000"),
+                ("energy1_label", "card"),
+                ("energy1_input", "1000000"),
+                ("energy2_label", "pkg"),
+                ("energy2_input", "500"),
+            ] {
+                std::fs::write(h.join(file), format!("{text}\n")).unwrap();
+            }
+        }
+        // Card 0 as an ordinary user sees it, card 1 with both readings.
+        let csv = "0, Intel(R) Arc(TM) Pro B70 Graphics, 32656, 24035, 8621, 0.00, 73.60, N/A, 312.00, 0.00, 2800, 2800, 400, N/A, -1, -1\n\
+                   1, Intel(R) Arc(TM) Pro B70 Graphics, 32656, 24035, 8621, 0.00, 73.60, 48.48, 312.00, 50.00, 1200, 2800, 400, N/A, -1, -1\n";
+        let mut last = XeEnergy::new();
+        let t0 = Instant::now();
+        let mut poll = |ms: u64| {
+            let mut g = parse_xpu_csv(csv);
+            fill_xe_sensors(&mut g, &root, &mut last, t0 + Duration::from_millis(ms));
+            g
+        };
+        let g = poll(0);
+        assert_eq!(g[0].temperature, Some(62.0));
+        assert_eq!(g[0].power_watts, 0.0); // one reading is not a rate yet
+        assert_eq!((g[1].temperature, g[1].power_watts), (Some(50.0), 48.48));
+
+        // 140 J in half a second.
+        std::fs::write(root.join("hwmon1/energy1_input"), "141000000\n").unwrap();
+        assert_eq!(poll(500)[0].power_watts, 280.0);
+        assert_eq!(poll(550)[0].power_watts, 280.0); // too soon: the last value
+
+        // A card without an hwmon entry would shift the rest: fill nothing.
+        std::fs::remove_dir_all(root.join("hwmon0")).unwrap();
+        let g = poll(1000);
+        assert_eq!((g[0].temperature, g[0].power_watts), (None, 0.0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
