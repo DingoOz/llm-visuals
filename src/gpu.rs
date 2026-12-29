@@ -313,6 +313,16 @@ fn nvidia_csv(
 /// N/A on current Intel drivers and parse as 0/None.
 const XPU_QUERY: &str = "--query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu,utilization.memory,power.draw,power.limit,temperature.gpu,clocks.current.graphics,clocks.max.graphics,clocks.current.media,fan.speed,pcie.link.gen.current,pcie.link.width.current";
 
+/// `XPU_QUERY`, with or without the fan. Without it the name stands in its
+/// column, which parses as "no reading" and keeps the others in place.
+fn xpu_query(ask_fan: bool) -> String {
+    if ask_fan {
+        XPU_QUERY.into()
+    } else {
+        XPU_QUERY.replace("fan.speed", "name")
+    }
+}
+
 impl GpuMonitor {
     pub fn new(backend: Arc<GpuBackend>) -> Self {
         Self {
@@ -389,8 +399,22 @@ impl GpuMonitor {
     }
 
     /// Intel GPUs via xpu-smi, same field order as NVIDIA_QUERY.
+    ///
+    /// The `xe` driver counts the fan's turns since anyone last read
+    /// `fan1_input`. Asked for `fan.speed`, xpu-smi reads that file and may
+    /// still answer N/A; our own read right after it then finds no turns and
+    /// shows a stopped fan. So once xpu-smi has had no answer, it is not
+    /// asked again.
     fn collect_xpu() -> Result<Vec<GpuStats>, String> {
-        run_smi("xpu-smi", XPU_QUERY).map(|out| parse_xpu_csv(&out))
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static ASK_FAN: AtomicBool = AtomicBool::new(true);
+        let query = xpu_query(ASK_FAN.load(Ordering::Relaxed));
+        let gpus = parse_xpu_csv(&run_smi("xpu-smi", &query)?);
+        if !gpus.is_empty() {
+            let answered = gpus.iter().any(|g| g.fan_pct.is_some());
+            ASK_FAN.store(answered, Ordering::Relaxed);
+        }
+        Ok(gpus)
     }
 
     /// Single-shot collect for initial stats.
@@ -2414,6 +2438,19 @@ mod tests {
         let real = "2,Intel(R) Arc(TM) Pro B70 Graphics,32656,32000,656,22.22,99.60,238.00,230.00,64.00,2508,2700,400,N/A,0,-1\n";
         assert_eq!(parse_xpu_csv(real)[0].utilization_gpu, 22.22);
         assert!(!parse_xpu_csv(real)[0].util_estimated);
+    }
+
+    #[test]
+    fn xpu_query_without_the_fan_keeps_every_column() {
+        assert_eq!(xpu_query(true), XPU_QUERY);
+        let query = xpu_query(false);
+        assert!(!query.contains("fan.speed"));
+        assert_eq!(query.split(',').count(), XPU_QUERY.split(',').count());
+        // Captured on an Arc Pro B70 (xpu-smi 2.4.0) with that query.
+        let row = "0, Intel(R) Arc(TM) Pro B70 Graphics, 32656, 24035.2, 8620.8, 0.00, 73.60, 277.12, 312.00, 63.00, 2800, 2800, 400, Intel(R) Arc(TM) Pro B70 Graphics, 4, 16\n";
+        let g = &parse_xpu_csv(row)[0];
+        assert_eq!(g.fan_pct, None);
+        assert_eq!((g.pcie_gen, g.pcie_width), (4, 16));
     }
 
     #[test]
