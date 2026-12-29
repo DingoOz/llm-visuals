@@ -674,6 +674,11 @@ The strip appears only when there is more than one model, so a single-server
 setup looks exactly as it did before. `--max-models N` caps how many are
 watched and `--pid A,B` restricts it to named processes.
 
+**Coming and going.** A server started or stopped later is picked up when you
+press `r`. With a proxy that swaps models on demand, such as llama-swap,
+`--rescan-every 10` does it for you every ten seconds: a new server appears, one
+that is gone leaves, and the focus stays on the model you were looking at.
+
 ---
 
 ## Alerts
@@ -1465,6 +1470,8 @@ server keeps no token counters, so the throughput panel says
                      an HTTP URL attaches to that inference endpoint;
                      an HF id streams real attention via the Python bridge
 --max-models N       most models to watch at once (default 8)
+--rescan-every 0     seconds between looks for started and stopped servers;
+                     0 = only when `r` is pressed (see Several models at once)
 --pid A,B            only watch these PIDs (default: every model found)
 --gpu 0,1            GPU indices to show (default: all)
 --no-nvml            use nvidia-smi subprocesses instead of native NVML telemetry

@@ -115,6 +115,18 @@ impl ClientWatch {
     }
 }
 
+/// How often to look for started and stopped servers without being asked.
+/// With `--rescan-every 0`, the default, the dashboard leaves that to the `r`
+/// key, and a headless run, which has no keys, looks on its own.
+pub fn scan_every(headless: bool, rescan_every: u64, no_servers: bool) -> Option<Duration> {
+    match rescan_every {
+        0 if !headless => None,
+        0 if no_servers => Some(Duration::from_secs(5)),
+        0 => Some(Duration::from_secs(30)),
+        n => Some(Duration::from_secs(n)),
+    }
+}
+
 /// Whether a discovery found a different set of servers than the one being
 /// watched. Servers are told apart by `DetectedModel::key` (the pid, or the
 /// port when the pid is unknown) and port, in any order.
@@ -190,6 +202,19 @@ mod tests {
         m.pid = pid;
         m.name = name.into();
         m
+    }
+
+    #[test]
+    fn only_a_headless_run_rescans_unasked() {
+        let secs = |s| Some(Duration::from_secs(s));
+        // As before the flag: the dashboard waits for `r`.
+        assert_eq!(scan_every(false, 0, true), None);
+        assert_eq!(scan_every(false, 0, false), None);
+        assert_eq!(scan_every(true, 0, true), secs(5));
+        assert_eq!(scan_every(true, 0, false), secs(30));
+        // Asked for, it holds in both.
+        assert_eq!(scan_every(false, 10, false), secs(10));
+        assert_eq!(scan_every(true, 10, true), secs(10));
     }
 
     #[test]
